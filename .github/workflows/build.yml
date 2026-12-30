@@ -1,0 +1,55 @@
+name: Build extension
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Validate and package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Validate JavaScript syntax and JSON files
+        run: |
+          set -e
+          for file in src/*.js src/shared/*.js; do
+            node --check "$file"
+          done
+          node -e '
+            const fs = require("fs");
+            const files = ["src/manifest.json", ...fs.readdirSync("src/_locales").map(locale => `src/_locales/${locale}/messages.json`)];
+            for (const file of files) {
+              JSON.parse(fs.readFileSync(file, "utf8"));
+              console.log("JSON OK:", file);
+            }
+          '
+
+      - name: Package extension
+        run: |
+          set -e
+          mkdir -p dist
+          cd src
+          zip -r ../dist/media-downloader-unleashed.xpi .
+          cd ..
+          ls -lh dist/media-downloader-unleashed.xpi
+
+      - name: Upload extension artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: media-downloader-unleashed-xpi
+          path: dist/media-downloader-unleashed.xpi
+          if-no-files-found: error

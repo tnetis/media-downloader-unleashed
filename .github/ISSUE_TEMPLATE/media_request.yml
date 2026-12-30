@@ -1,0 +1,32 @@
+name: Report undetected media
+description: Share a website or media URL that the extension does not detect
+title: "[Media detection] "
+labels: ["media-detection"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve media detection. Please remove any private or sensitive information before submitting.
+  - type: input
+    id: website
+    attributes:
+      label: Website or media URL
+      description: The page or media URL where detection fails.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: What do you do to load/play the media?
+    validations:
+      required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: Detection settings
+      description: Which detection methods are enabled (MIME, URL, hide segments, media cache)?
+  - type: textarea
+    id: notes
+    attributes:
+      label: Additional notes

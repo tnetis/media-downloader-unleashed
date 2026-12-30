@@ -1,0 +1,37 @@
+name: Bug report
+description: Report a problem with the extension
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue. Please remove any private or sensitive information before submitting.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Describe the problem and what you expected to happen.
+    validations:
+      required: true
+  - type: input
+    id: media-url
+    attributes:
+      label: Media URL or website
+      description: If the issue is about a specific media URL or website, add it here.
+  - type: input
+    id: version
+    attributes:
+      label: Extension version
+      placeholder: "4.3.6"
+  - type: textarea
+    id: environment
+    attributes:
+      label: Browser and device
+      description: Browser name/version and device/OS.
+      placeholder: "Firefox 140 on Linux"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Additional details or console errors
+      description: Any errors shown in the browser console (Ctrl+Shift+I).

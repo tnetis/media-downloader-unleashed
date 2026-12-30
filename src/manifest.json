@@ -1,0 +1,61 @@
+{
+  "name": "Media Downloader Unleashed!!",
+  "manifest_version": 3,
+  "version": "4.3.6",
+  "description": "__MSG_extensionDescription__",
+  "author": "🦊 helloyanis",
+  "developer": {
+    "name": "🦊 helloyanis",
+    "url": "https://🦊💻️.ws"
+  },
+  "permissions": [
+    "storage",
+    "webRequest",
+    "webRequestBlocking",
+    "webRequestFilterResponse",
+    "webRequestFilterResponse.serviceWorkerScript",
+    "unlimitedStorage"
+  ],
+  "optional_permissions": [
+    "downloads"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "homepage_url": "https://github.com/helloyanis/media-downloader-unleashed",
+  "background": {
+    "scripts": [
+      "shared/media-types.js",
+      "shared/settings.js",
+      "shared/request-utils.js",
+      "shared/cache.js",
+      "shared/parsers.js",
+      "detector.js",
+      "downloader.js",
+      "libraries/client-zip.js"
+    ]
+  },
+  "icons": {
+    "96": "icons/file_save.svg",
+    "128": "icons/file_save.svg"
+  },
+  "action": {
+    "default_title": "__MSG_actionTitle__"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "{dab9a10d-f9c5-4e8d-9351-67531e85b508}",
+      "data_collection_permissions": {
+        "required": [
+          "none"
+        ]
+      },
+      "strict_min_version": "140.0"
+    },
+    "gecko_android": {
+      "strict_min_version": "142.0"
+    }
+  },
+  "default_locale": "en",
+  "options_page": "popup.html?options=true"
+}
