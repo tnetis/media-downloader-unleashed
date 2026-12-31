@@ -545,8 +545,8 @@ mdui-card {
 }
 
 code {
-    background-color: var(--mdui-color-surface-container-low);
-    color: var(--mdui-color-on-surface);
+    background-color: rgb(var(--mdui-color-surface-container-low));
+    color: rgb(var(--mdui-color-on-surface));
     font-family: monospace;
     overflow-wrap: anywhere;
 }

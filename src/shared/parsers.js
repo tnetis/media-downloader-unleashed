@@ -38,6 +38,34 @@ function parseM3U8Attributes(line) {
   return attrs;
 }
 
+const MAX_DASH_SEGMENTS = 100000;
+
+function validateDashSegmentCount(count) {
+  if (!Number.isFinite(count) || count < 0) return 0;
+  if (count > MAX_DASH_SEGMENTS) {
+    throw new Error(`DASH segment count exceeds limit of ${MAX_DASH_SEGMENTS}.`);
+  }
+  return Math.floor(count);
+}
+
+function getElementsByLocalName(root, localName) {
+  if (!root) return [];
+  const result = [];
+  const all = root.getElementsByTagName('*');
+  for (let i = 0; i < all.length; i++) {
+    if (all[i].localName === localName) result.push(all[i]);
+  }
+  return result;
+}
+
+function getDirectChildByLocalName(node, localName) {
+  if (!node) return null;
+  for (const child of Array.from(node.children || [])) {
+    if (child.localName === localName) return child;
+  }
+  return null;
+}
+
 // Resolve the effective base URL for a DASH element, walking up the
 // Representation -> AdaptationSet -> Period -> MPD hierarchy and combining
 // every <BaseURL> found along the way.
@@ -80,7 +108,7 @@ function computeSegmentTimelineStartTimes(sElems, timescale = 1, fallbackEndSeco
     if (!Number.isFinite(cursor)) cursor = 0;
 
     const r = rAttr !== null ? parseInt(rAttr, 10) : 0;
-    let count;
+    let count = 0;
     if (Number.isFinite(r) && r < 0) {
       // r="-1" means repeat until the next S@t or the end of the Period.
       let endTime = null;
@@ -98,12 +126,21 @@ function computeSegmentTimelineStartTimes(sElems, timescale = 1, fallbackEndSeco
           endTime = Math.ceil(endSeconds * (timescale || 1));
         }
       }
-      count = endTime !== null ? Math.max(0, Math.ceil((endTime - cursor) / duration)) : 0;
+      if (endTime !== null) {
+        if (!Number.isFinite(endTime)) {
+          throw new Error('DASH SegmentTimeline end time is invalid.');
+        }
+        count = Math.max(0, Math.ceil((endTime - cursor) / duration));
+      }
     } else {
       count = (Number.isFinite(r) ? r : 0) + 1;
     }
 
-    for (let k = 0; k < count; k++) {
+    const safeCount = validateDashSegmentCount(count);
+    if (starts.length + safeCount > MAX_DASH_SEGMENTS) {
+      throw new Error(`DASH segment count exceeds limit of ${MAX_DASH_SEGMENTS}.`);
+    }
+    for (let k = 0; k < safeCount; k++) {
       starts.push(cursor);
       cursor += duration;
     }
@@ -175,44 +212,52 @@ function collectMpdSegmentUrls(manifestText, manifestUrl) {
     const xmlDoc = parser.parseFromString(String(manifestText || ''), 'application/xml');
     if (xmlDoc.querySelector('parsererror')) return segmentUrls;
 
-    const NS = xmlDoc.documentElement.namespaceURI || 'urn:mpeg:dash:schema:mpd:2011';
     const mpdBase = getDirectoryUrl(manifestUrl);
-    const mpdRoot = xmlDoc.getElementsByTagNameNS(NS, 'MPD')[0];
-    const period = xmlDoc.getElementsByTagNameNS(NS, 'Period')[0];
+    const mpdRoot = xmlDoc.documentElement;
+    if (!mpdRoot || mpdRoot.localName !== 'MPD') return segmentUrls;
+    const period = getDirectChildByLocalName(mpdRoot, 'Period');
     if (!period) return segmentUrls;
 
-    const adaptationSets = Array.from(period.getElementsByTagNameNS(NS, 'AdaptationSet')).filter((asNode) => {
-      const mimeType = asNode.getAttribute('mimeType')?.toLowerCase() || '';
-      const contentType = asNode.getAttribute('contentType')?.toLowerCase() || '';
-      if (mimeType.startsWith('audio/') || mimeType.startsWith('video/')) return true;
-      if (contentType === 'audio' || contentType === 'video') return true;
+    const periodSegTmpl = getDirectChildByLocalName(period, 'SegmentTemplate');
+    const periodSegList = getDirectChildByLocalName(period, 'SegmentList');
+    const periodSegBase = getDirectChildByLocalName(period, 'SegmentBase');
 
-      const reps = asNode.getElementsByTagNameNS(NS, 'Representation');
-      for (let i = 0; i < reps.length; i++) {
-        const repMimeType = reps[i].getAttribute('mimeType')?.toLowerCase() || '';
-        if (repMimeType.startsWith('audio/') || repMimeType.startsWith('video/')) return true;
-      }
-      return false;
-    });
+    const adaptationSets = Array.from(period.children)
+      .filter(child => child.localName === 'AdaptationSet')
+      .filter((asNode) => {
+        const mimeType = asNode.getAttribute('mimeType')?.toLowerCase() || '';
+        const contentType = asNode.getAttribute('contentType')?.toLowerCase() || '';
+        if (mimeType.startsWith('audio/') || mimeType.startsWith('video/')) return true;
+        if (contentType === 'audio' || contentType === 'video') return true;
+
+        const reps = Array.from(asNode.children).filter(child => child.localName === 'Representation');
+        for (const rep of reps) {
+          const repMimeType = rep.getAttribute('mimeType')?.toLowerCase() || '';
+          if (repMimeType.startsWith('audio/') || repMimeType.startsWith('video/')) return true;
+        }
+        return false;
+      });
 
     for (const asNode of adaptationSets) {
-      const setSegTmplNode = asNode.getElementsByTagNameNS(NS, 'SegmentTemplate')[0];
-      const repNodes = Array.from(asNode.getElementsByTagNameNS(NS, 'Representation'));
+      const setSegTmplNode = getDirectChildByLocalName(asNode, 'SegmentTemplate');
+      const setSegListNode = getDirectChildByLocalName(asNode, 'SegmentList');
+      const setSegBaseNode = getDirectChildByLocalName(asNode, 'SegmentBase');
+      const repNodes = Array.from(asNode.children).filter(child => child.localName === 'Representation');
 
       for (const repNode of repNodes) {
         const repId = repNode.getAttribute('id') || '';
         const bandwidth = parseInt(repNode.getAttribute('bandwidth') || '0', 10);
         const repBaseUrl = resolveMpdBaseUrl(repNode, mpdBase);
 
-        const repSegListNode = repNode.getElementsByTagNameNS(NS, 'SegmentList')[0] || asNode.getElementsByTagNameNS(NS, 'SegmentList')[0];
+        const repSegListNode = getDirectChildByLocalName(repNode, 'SegmentList') || setSegListNode || periodSegList;
         if (repSegListNode) {
-          const initNode = repSegListNode.getElementsByTagNameNS(NS, 'Initialization')[0];
+          const initNode = getDirectChildByLocalName(repSegListNode, 'Initialization');
           const initUrl = initNode?.getAttribute('sourceURL') || initNode?.textContent?.trim() || null;
           if (initUrl) {
             addSegmentUrl(initUrl, repBaseUrl);
           }
 
-          const segNodes = Array.from(repSegListNode.getElementsByTagNameNS(NS, 'SegmentURL'));
+          const segNodes = Array.from(repSegListNode.children).filter(child => child.localName === 'SegmentURL');
           for (const segNode of segNodes) {
             const media = segNode.getAttribute('media');
             if (media) {
@@ -222,32 +267,43 @@ function collectMpdSegmentUrls(manifestText, manifestUrl) {
           continue;
         }
 
-        const repSegBaseNode = repNode.getElementsByTagNameNS(NS, 'SegmentBase')[0] || asNode.getElementsByTagNameNS(NS, 'SegmentBase')[0];
+        const repSegBaseNode = getDirectChildByLocalName(repNode, 'SegmentBase') || setSegBaseNode || periodSegBase;
         if (repSegBaseNode) {
           continue;
         }
 
-        const repSegTmplNode = repNode.getElementsByTagNameNS(NS, 'SegmentTemplate')[0];
-        const effectiveTmplNode = repSegTmplNode || setSegTmplNode;
-        if (!effectiveTmplNode) continue;
+        const repSegTmplNode = getDirectChildByLocalName(repNode, 'SegmentTemplate');
+        const templateLayers = [repSegTmplNode, setSegTmplNode, periodSegTmpl].filter(Boolean);
+        if (templateLayers.length === 0) continue;
 
-        const tmpl = {
-          media: effectiveTmplNode.getAttribute('media'),
-          initialization: effectiveTmplNode.getAttribute('initialization'),
-          duration: parseInt(effectiveTmplNode.getAttribute('duration') || '0', 10),
-          timescale: parseInt(effectiveTmplNode.getAttribute('timescale') || '1', 10),
-          startNumber: effectiveTmplNode.getAttribute('startNumber') !== null ? parseInt(effectiveTmplNode.getAttribute('startNumber'), 10) : 1,
+        const getTemplateAttribute = (name, fallback = null) => {
+          for (const node of templateLayers) {
+            if (node.hasAttribute(name)) return node.getAttribute(name);
+          }
+          return fallback;
         };
+        const tmpl = {
+          media: getTemplateAttribute('media'),
+          initialization: getTemplateAttribute('initialization'),
+          duration: parseInt(getTemplateAttribute('duration', '0') || '0', 10),
+          timescale: parseInt(getTemplateAttribute('timescale', '1') || '1', 10),
+          startNumber: getTemplateAttribute('startNumber') !== null
+            ? parseInt(getTemplateAttribute('startNumber'), 10)
+            : 1,
+        };
+        if (!tmpl.media) continue;
 
         if (tmpl.initialization) {
           addSegmentUrl(substituteMpdVariables(tmpl.initialization, { id: repId, bandwidth }), repBaseUrl);
         }
 
-        const mediaPresentationDuration = mpdRoot?.getAttribute('mediaPresentationDuration');
-        const timelineNode = effectiveTmplNode.getElementsByTagNameNS(NS, 'SegmentTimeline')[0];
+        const mediaPresentationDuration = mpdRoot.getAttribute('mediaPresentationDuration');
+        const timelineNode = templateLayers
+          .map(node => getDirectChildByLocalName(node, 'SegmentTimeline'))
+          .find(Boolean);
         let segmentStartTimes = null;
         if (timelineNode) {
-          const sElems = Array.from(timelineNode.getElementsByTagNameNS(NS, 'S'));
+          const sElems = Array.from(timelineNode.children).filter(child => child.localName === 'S');
           segmentStartTimes = computeSegmentTimelineStartTimes(
             sElems,
             tmpl.timescale,
@@ -255,15 +311,15 @@ function collectMpdSegmentUrls(manifestText, manifestUrl) {
           );
         }
 
-        const usesTimeVar = typeof tmpl.media === 'string' && /\$Time(?:%0\d+d)?\$/.test(tmpl.media);
+        const usesTimeVar = /\$Time(?:%0\d+d)?\$/.test(tmpl.media);
 
         if (usesTimeVar) {
           if (!segmentStartTimes?.length) {
             if (tmpl.duration > 0 && mediaPresentationDuration) {
               const totalSeconds = parseIsoDuration(mediaPresentationDuration);
               const segmentLengthSeconds = tmpl.duration / (tmpl.timescale || 1);
-              if (segmentLengthSeconds > 0) {
-                const estimatedCount = Math.ceil(totalSeconds / segmentLengthSeconds);
+              if (Number.isFinite(totalSeconds) && totalSeconds > 0 && segmentLengthSeconds > 0) {
+                const estimatedCount = validateDashSegmentCount(Math.ceil(totalSeconds / segmentLengthSeconds));
                 segmentStartTimes = [];
                 for (let index = 0; index < estimatedCount; index++) {
                   segmentStartTimes.push(index * tmpl.duration);
@@ -285,8 +341,8 @@ function collectMpdSegmentUrls(manifestText, manifestUrl) {
           } else if (tmpl.duration > 0 && mediaPresentationDuration) {
             const totalSeconds = parseIsoDuration(mediaPresentationDuration);
             const segmentLengthSeconds = tmpl.duration / (tmpl.timescale || 1);
-            if (segmentLengthSeconds > 0) {
-              const estimatedCount = Math.ceil(totalSeconds / segmentLengthSeconds);
+            if (Number.isFinite(totalSeconds) && totalSeconds > 0 && segmentLengthSeconds > 0) {
+              const estimatedCount = validateDashSegmentCount(Math.ceil(totalSeconds / segmentLengthSeconds));
               for (let index = 0; index < estimatedCount; index++) {
                 const mediaPath = substituteMpdVariables(tmpl.media, { id: repId, bandwidth }, { number: tmpl.startNumber + index });
                 addSegmentUrl(mediaPath, repBaseUrl);
@@ -304,18 +360,24 @@ function collectMpdSegmentUrls(manifestText, manifestUrl) {
 }
 
 // Collect segment URLs from a manifest based on its type (HLS or DASH).
+// The URL may be extensionless (signed CDN endpoints), so also sniff content.
 function collectSegmentUrlsFromManifest(manifestText, manifestUrl) {
   let pathname = '';
   try {
     pathname = new URL(manifestUrl).pathname.toLowerCase();
   } catch (error) {
-    return new Set();
+    pathname = '';
   }
-  if (pathname.endsWith('.m3u8')) {
-    return collectM3U8SegmentUrls(manifestText, manifestUrl);
+  const text = String(manifestText || '');
+  const trimmed = text.replace(/^\uFEFF/, '').replace(/^\s+/, '');
+  const looksLikeHls = /^#EXTM3U(?:\s|$)/i.test(trimmed);
+  const looksLikeDash = /^(?:<\?xml\b[\s\S]*?\?>\s*)?(?:<!--[\s\S]*?-->\s*)*<(?:[\w.-]+:)?MPD(?:\s|>)/i.test(trimmed);
+
+  if (pathname.endsWith('.m3u8') || looksLikeHls) {
+    return collectM3U8SegmentUrls(text, manifestUrl);
   }
-  if (pathname.endsWith('.mpd')) {
-    return collectMpdSegmentUrls(manifestText, manifestUrl);
+  if (pathname.endsWith('.mpd') || looksLikeDash) {
+    return collectMpdSegmentUrls(text, manifestUrl);
   }
   return new Set();
 }

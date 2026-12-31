@@ -16,13 +16,7 @@ if (typeof browser === 'undefined') {
 }
 
 function findRequestData(url, size) {
-    let requestList = requests?.[url];
-    if (!Array.isArray(requestList)) {
-        const matchedEntry = Object.entries(requests || {}).find(([storedUrl]) =>
-            storedUrl === url || storedUrl.includes(url)
-        );
-        requestList = matchedEntry?.[1];
-    }
+    const requestList = requests?.[url];
     if (!Array.isArray(requestList) || requestList.length === 0) {
         throw new Error(`No matching request found for ${url}`);
     }
@@ -104,7 +98,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     let mediaBlobUrl = mediaUrl; // Default to direct URL
     let mediaBlob = null;
-    const downloadMethod = await browser.storage.local.get('download-method').then((result) => result['download-method']);
+    const downloadMethod = (await browser.storage.local.get('download-method').then((result) => result['download-method'])) ?? 'fetch';
 
     let previewRequestData = null;
     try {
@@ -122,7 +116,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     const normalizedPreviewContentType = normalizeContentType(previewContentType);
     const isMpdPreview = previewPathname.endsWith('.mpd') || normalizedPreviewContentType.includes('applicationdashxml');
 
+    let previewDownloadInFlight = false;
     const triggerPreviewDownload = async () => {
+        if (previewDownloadInFlight) return;
+        previewDownloadInFlight = true;
+        if (downloadButton) downloadButton.disabled = true;
         try {
             const requestData = findRequestData(mediaUrl, mediaSize);
             const headers = [];
@@ -162,7 +160,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 return;
             }
 
-            await browser.runtime.sendMessage({
+            const result = await browser.runtime.sendMessage({
                 action,
                 url: mediaUrl,
                 fileName: fileTitle || getFileName(mediaUrl) || 'media',
@@ -172,6 +170,9 @@ document.addEventListener('DOMContentLoaded', async () => {
                 skipCache,
                 incognito: inIncognito
             });
+            if (result && result.error) {
+                throw new Error(result.error);
+            }
             mdui.snackbar({
                 message: browser.i18n.getMessage('downloadStartedMessage', [fileTitle || 'media']),
                 autoCloseDelay: 4000,
@@ -180,6 +181,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         } catch (error) {
             console.error('Error starting preview download:', error);
             showError(error?.message || browser.i18n.getMessage('previewMediaError'));
+        } finally {
+            previewDownloadInFlight = false;
+            if (downloadButton) downloadButton.disabled = false;
         }
     };
 
@@ -194,7 +198,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         return;
     }
 
-    if (downloadMethod === 'fetch' && isStream !== 'true') {
+    if (isStream !== 'true') {
         try {
             mediaBlob = await fetchMedia(mediaUrl, mediaSize);
             mediaBlobUrl = URL.createObjectURL(mediaBlob);
@@ -231,10 +235,20 @@ document.addEventListener('DOMContentLoaded', async () => {
                             }
                             initParams.headers = headers;
                             initParams.referrer = getRequestReferer(requestData) || undefined;
-                            initParams.method = requestData.method || 'GET';
-                            initParams.body = requestData.method && requestData.method !== 'GET'
-                                ? getRequestFetchBody(requestData)
-                                : null;
+                            // Only the manifest request should replay the
+                            // captured method/body. Segments, init maps and
+                            // keys must be fetched with GET.
+                            let isManifestRequest = false;
+                            try {
+                                isManifestRequest = new URL(context.url, window.location.href).href ===
+                                    new URL(mediaUrl, window.location.href).href;
+                            } catch (error) {
+                                isManifestRequest = context.url === mediaUrl;
+                            }
+                            if (isManifestRequest && requestData.method && requestData.method !== 'GET') {
+                                initParams.method = requestData.method;
+                                initParams.body = getRequestFetchBody(requestData);
+                            }
                         } catch (error) {
                             console.warn('Could not apply stored request headers to HLS request:', error);
                         }
@@ -316,6 +330,10 @@ async function fetchMedia(url, size) {
 
     if (!response.ok) {
         throw new Error(`Failed to fetch media: ${response.status} ${response.statusText}`);
+    }
+    const partialState = getResponsePartialState(response.status, response.headers);
+    if (partialState.isPartial) {
+        throw new Error(browser.i18n.getMessage('partialResponseError'));
     }
 
     return response.blob();

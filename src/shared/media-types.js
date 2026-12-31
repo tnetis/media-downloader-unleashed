@@ -214,6 +214,14 @@ function getFileName(url, maxLength = 100) {
     let pathname = parsedUrl.pathname;
     let fileName = pathname.substring(pathname.lastIndexOf('/') + 1);
     fileName = fileName.split('?')[0];
+
+    // Decode before sanitizing so percent-encoded markup (e.g. %3Cimg%3E)
+    // cannot bypass the filename sanitization and reach innerHTML sinks.
+    try {
+      fileName = decodeURIComponent(fileName);
+    } catch (error) {
+      // Keep the raw filename if percent-decoding fails.
+    }
     fileName = fileName.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_');
 
     if (fileName === '') {
@@ -227,11 +235,7 @@ function getFileName(url, maxLength = 100) {
       fileName = stem.substring(0, maxLength) + '…' + extension;
     }
 
-    try {
-      return decodeURIComponent(fileName);
-    } catch (error) {
-      return fileName;
-    }
+    return fileName;
   } catch (error) {
     console.error("Invalid URL", error);
     return '';

@@ -15,7 +15,9 @@ function sanitizeFileName(name) {
   // Remove invalid characters for file names while keeping dots so file
   // extensions survive. Also avoid "." / ".." path components and the
   // trailing dots/spaces that Windows does not allow.
-  let sanitized = String(name ?? '').replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').trim();
+  // Also strip shell expansion characters ($ and backtick): generated
+  // ffmpeg commands quote filenames with double quotes.
+  let sanitized = String(name ?? '').replace(/[<>:"/\\|?*$`\x00-\x1F]/g, '_').trim();
   sanitized = sanitized.replace(/[. ]+$/g, '');
   if (!sanitized || sanitized === '.' || sanitized === '..') {
     return '_';
@@ -114,21 +116,29 @@ async function refreshExtensionBadge() {
  * Queue a download for Android (fetch method).
  * On Firefox for Android, downloads triggered from background scripts using the downloads API or blob URLs don't work properly, so we need to queue them and let the popup handle the actual download when the user opens it.
  */
+function withAndroidQueueLock(task) {
+  if (typeof withUrlLock === 'function') {
+    return withUrlLock('__androidQueue__', task);
+  }
+  return task();
+}
+
 async function queueAndroidDownload(blob, filename, requestId) {
   let blobKey = null;
   try {
     blobKey = `${requestId}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     await storeQueuedDownloadBlob(blobKey, blob);
-    const queuedDownloads = await browser.storage.session.get('queuedAndroidDownloads').then(r => r.queuedAndroidDownloads || []);
-
-    queuedDownloads.push({
-      requestId,
-      filename,
-      key: blobKey,
-      timestamp: Date.now()
+    await withAndroidQueueLock(async () => {
+      const queuedDownloads = await browser.storage.session.get('queuedAndroidDownloads')
+        .then(r => Array.isArray(r.queuedAndroidDownloads) ? r.queuedAndroidDownloads : []);
+      queuedDownloads.push({
+        requestId,
+        filename,
+        key: blobKey,
+        timestamp: Date.now()
+      });
+      await browser.storage.session.set({ queuedAndroidDownloads: queuedDownloads });
     });
-
-    await browser.storage.session.set({ queuedAndroidDownloads: queuedDownloads });
     await refreshExtensionBadge();
     // Attempt to send message to frontend, if open, to trigger immediate download without waiting for popup open
     notifyUi({ action: 'triggerQueuedAndroidDownloads' });
@@ -137,7 +147,32 @@ async function queueAndroidDownload(blob, filename, requestId) {
       deleteQueuedDownloadBlob(blobKey).catch(() => {});
     }
     console.error('Error queuing Android download:', error);
+    throw error;
   }
+}
+
+async function removeQueuedAndroidDownloads(entriesToRemove) {
+  const removals = Array.isArray(entriesToRemove) ? entriesToRemove : [];
+  if (removals.length === 0) return;
+  await withAndroidQueueLock(async () => {
+    const queuedDownloads = await browser.storage.session.get('queuedAndroidDownloads')
+      .then(r => Array.isArray(r.queuedAndroidDownloads) ? r.queuedAndroidDownloads : []);
+    const remaining = queuedDownloads.filter(entry => !removals.some(removal => {
+      if (!removal || !entry) return false;
+      if (removal.key && entry.key === removal.key) return true;
+      if (removal.requestId && entry.requestId === removal.requestId &&
+          (removal.timestamp === undefined || removal.timestamp === null || entry.timestamp === removal.timestamp)) {
+        return true;
+      }
+      return false;
+    }));
+    if (remaining.length > 0) {
+      await browser.storage.session.set({ queuedAndroidDownloads: remaining });
+    } else {
+      await browser.storage.session.remove('queuedAndroidDownloads');
+    }
+  });
+  await refreshExtensionBadge();
 }
 
 async function setPendingPopupState(state) {
@@ -160,8 +195,19 @@ function waitForPopupResolution(requestId) {
 }
 
 async function requestPopupPrompt(requestId, state, message) {
-  await setPendingPopupState(state);
+  // Register the resolver before writing pending state so a cancel arriving
+  // during the async storage write still resolves this prompt.
   const waitForResult = waitForPopupResolution(requestId);
+  try {
+    await setPendingPopupState(state);
+  } catch (error) {
+    pendingPromptResolvers.delete(requestId);
+    throw error;
+  }
+  if (!pendingPromptResolvers.has(requestId)) {
+    await clearPendingPopupState(requestId).catch(() => {});
+    return waitForResult;
+  }
   notifyUi(message).catch(() => {});
   return waitForResult;
 }
@@ -315,11 +361,13 @@ async function recoverInterruptedDownloads() {
       await browser.storage.session.set({ failedDownloads });
       await browser.storage.session.remove('ongoingDownloadsState');
       console.warn('Recovered interrupted downloads after background restart:', entries.length);
+    }
 
-      const pending = stored.pendingPopupState;
-      if (pending?.requestId && entries.some(entry => entry?.requestId === pending.requestId)) {
-        await browser.storage.session.remove('pendingPopupState');
-      }
+    const pending = stored.pendingPopupState;
+    if (pending?.requestId && !entries.some(entry => entry?.requestId === pending.requestId)) {
+      await browser.storage.session.remove('pendingPopupState');
+    }
+    if (entries.length > 0) {
       await refreshExtensionBadge();
     }
   } catch (error) {
@@ -377,8 +425,23 @@ async function applySegmentParamOverrides(url) {
  * Tries to fetch from IndexedDB cache first.
  * If missing, falls back to network fetch.
  */
-async function fetchWithCache(url, options = {}, skipCache = false) {
+async function fetchWithCache(url, options = {}, skipCache = false, incognito = false) {
   url = await applySegmentParamOverrides(url);
+
+  // Only cacheable GET requests without a body or Range header may reuse the
+  // captured response, and private/normal caches must stay partitioned.
+  const requestMethod = String(options.method || 'GET').toUpperCase();
+  let hasRangeHeader = false;
+  if (options.headers) {
+    if (typeof options.headers.has === 'function') {
+      hasRangeHeader = options.headers.has('range');
+    } else {
+      hasRangeHeader = Object.keys(options.headers).some(name => name.toLowerCase() === 'range');
+    }
+  }
+  if (requestMethod !== 'GET' || options.body || hasRangeHeader) {
+    skipCache = true;
+  }
 
   // The popup computes skipCache from the media-cache / media-cache-private
   // settings for the browsing context the request came from. The background
@@ -388,12 +451,13 @@ async function fetchWithCache(url, options = {}, skipCache = false) {
     return fetch(url, options);
   }
 
+  const cacheKey = getCacheKey(url, incognito);
   try {
     const db = await openCacheDB();
     const cachedItem = await new Promise((resolve, reject) => {
       const tx = db.transaction([STORE_NAME], "readonly");
       const store = tx.objectStore(STORE_NAME);
-      const req = store.get(url);
+      const req = store.get(cacheKey);
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
     });
@@ -442,16 +506,23 @@ async function downloadRawMedia(url, fileName, headers, downloadMethod, request,
   });
       handleProgressUpdate({ action: 'updateProgress', percentage: null, requestId: request.requestId, processed: null, total: null }); // Initialize progress
       fileName = sanitizeFileName(fileName);
+      const requestMethod = String(request?.method || 'GET').toUpperCase();
+      if (downloadMethod === 'browser' && requestMethod !== 'GET' && requestMethod !== 'HEAD') {
+        // browser.downloads cannot replay request bodies; use fetch so POST
+        // media requests are downloaded correctly.
+        downloadMethod = 'fetch';
+      }
       if (downloadMethod === 'browser') {
       if (request?.isPartialResponse) {
         throw new Error(browser.i18n.getMessage("partialResponseError"));
       }
+      const downloadUrl = await applySegmentParamOverrides(url);
       // Use the browser.downloads API to download the file
       const downloadId = await browser.downloads.download({
-        url,
+        url: downloadUrl,
         filename: fileName,
         headers: headersArr,
-        method: request.method || 'GET',
+        method: requestMethod,
         incognito: incognito
       });
       const entry = ongoingDownloads.get(request.requestId);
@@ -473,13 +544,13 @@ async function downloadRawMedia(url, fileName, headers, downloadMethod, request,
 
       // Send the request by fetching the URL with the appropriate method and headers (referrer can't be set in headers but can be set as a fetch option) so servers will think the request is coming from the same site
       const response = await fetchWithCache(url, {
-        method: request.method,
+        method: requestMethod,
         headers: Object.fromEntries(headers.map(h => [h.name, h.value])),
         referrer: getRequestReferer(request),
-        body: request.method && request.method !== 'GET' ? getRequestFetchBody(request) : null,
+        body: requestMethod !== 'GET' && requestMethod !== 'HEAD' ? getRequestFetchBody(request) : null,
         signal,
       },
-      skipCache);
+      skipCache, incognito);
 
       if (!response.ok) {
         throw new Error(`Error downloading media file with fetch: ${response.status}`);
@@ -537,7 +608,7 @@ async function downloadRawMedia(url, fileName, headers, downloadMethod, request,
       if (await isAndroid() && downloadMethod === 'fetch') {
         await queueAndroidDownload(blob, fileName, request.requestId);
         notifyUi({ action: 'downloadComplete', requestId: request.requestId });
-        handleDownloadCompletion(request.requestId);
+        await handleDownloadCompletion(request.requestId);
         return;
       }
       
@@ -551,7 +622,7 @@ async function downloadRawMedia(url, fileName, headers, downloadMethod, request,
       console.log('Media file downloaded:', blobUrl);
       scheduleBlobUrlRevoke(blobUrl); // Clean up the blob URL after the browser has read it
       notifyUi({ action: 'downloadComplete', requestId: request.requestId });
-      handleDownloadCompletion(request.requestId);
+      await handleDownloadCompletion(request.requestId);
     }
   } catch (e) {
     if (isAbortError(e)) {
@@ -561,7 +632,7 @@ async function downloadRawMedia(url, fileName, headers, downloadMethod, request,
     }
     console.error("Error during raw media download:", e);
     notifyUi({ action: 'downloadFailed', requestId: request.requestId, message: e.message || String(e) });
-    handleDownloadCompletion(request.requestId, true);
+    await handleDownloadCompletion(request.requestId, true);
     throw e; // Re-throw to allow popup.js to handle it as well
   }
 }
@@ -583,22 +654,28 @@ async function downloadM3U8Offline(m3u8Url, fileName, headers, downloadMethod, r
     // Add the current download to the ongoingDownloads map
     handleProgressUpdate({ action: 'updateProgress', percentage: null, requestId: request.requestId, processed: null, total: null }); // Initialize progress
     const getText = async (url) => {
-      const res = await fetchWithCache(url, {
+      const fetchOptions = {
         headers: Object.fromEntries(headers.map(h => [h.name, h.value])),
-        method: request.method,
-        referrer:
-          getRequestReferer(request) || "",
-        body: request.method && request.method !== 'GET' ? getRequestFetchBody(request) : null,
+        referrer: getRequestReferer(request) || "",
         signal
-      },
-    skipCache);
+      };
+      // A captured manifest request can use a non-GET method. Only replay it
+      // for the original playlist URL; variant playlists and segments are
+      // separate subresources and must be requested with GET.
+      if (url === m3u8Url && request.method && request.method !== 'GET') {
+        fetchOptions.method = request.method;
+        fetchOptions.body = getRequestFetchBody(request);
+      }
+      const res = await fetchWithCache(url, fetchOptions, skipCache, incognito);
       if (!res.ok) {
         throw new Error(`Failed to fetch playlist ${url}: ${res.status}`);
       }
-      return res.text();
+      return { text: await res.text(), url: res.url || url };
     };
 
-    const m3u8Text = await getText(m3u8Url);
+    const manifestResult = await getText(m3u8Url);
+    const m3u8Text = manifestResult.text;
+    const m3u8FinalUrl = manifestResult.url || m3u8Url;
     const isMasterPlaylist = m3u8Text.includes("#EXT-X-STREAM-INF");
 
     let videoUrl = m3u8Url;
@@ -608,15 +685,15 @@ async function downloadM3U8Offline(m3u8Url, fileName, headers, downloadMethod, r
 
     if (isMasterPlaylist) {
       const lines = m3u8Text.split("\n");
-      const base = getDirectoryUrl(m3u8Url);
+      const base = getDirectoryUrl(m3u8FinalUrl);
 
       const selectedTracks = await selectStreamVariant(lines, base, {
         headers: Object.fromEntries(headers.map(h => [h.name, h.value])),
         referrer: getRequestReferer(request),
-        method: request.method,
         signal,
         requestId: request.requestId,
-        url: m3u8Url
+        url: m3u8Url,
+        incognito
       }, skipCache);
       if (!selectedTracks) {
         //User canceled the variant selection, abort the download
@@ -643,7 +720,7 @@ async function downloadM3U8Offline(m3u8Url, fileName, headers, downloadMethod, r
       audioUrl = audioUrls[0]?.url || null;
       if (!videoUrl && !audioUrls.length) {
         notifyUi({ action: 'downloadComplete', requestId: request.requestId });
-        handleDownloadCompletion(request.requestId);
+        await handleDownloadCompletion(request.requestId);
         return;
       }
     }
@@ -653,26 +730,61 @@ async function downloadM3U8Offline(m3u8Url, fileName, headers, downloadMethod, r
     }
 
     async function downloadSegments(playlistUrl) {
-      const playlistText = await getText(playlistUrl);
+      const playlistResult = await getText(playlistUrl);
+      const playlistText = playlistResult.text;
+      const playlistFinalUrl = playlistResult.url || playlistUrl;
       const rawLines = playlistText.split(/\r?\n/);
 
-      // helpers for fetch options
+      // Helpers for subresource fetch options (keys, init maps, segments).
+      // These are always GET requests even if the manifest was captured via
+      // POST; replaying the manifest method/body would break them.
       const fetchOpts = {
         headers: Object.fromEntries(headers.map(h => [h.name, h.value])),
         referrer: getRequestReferer(request),
-        method: request.method,
-        body: request.method && request.method !== 'GET' ? getRequestFetchBody(request) : null,
         signal
+      };
+
+      const fetchHlsResource = async (url, byteRange = null) => {
+        if (!byteRange) {
+          return fetchWithCache(url, fetchOpts, skipCache, incognito);
+        }
+        const rangeHeaders = {
+          ...fetchOpts.headers,
+          Range: `bytes=${byteRange.start}-${byteRange.end}`
+        };
+        const res = await fetchWithCache(url, {
+          headers: rangeHeaders,
+          referrer: fetchOpts.referrer,
+          signal
+        }, true, incognito);
+        if (!res.ok) return res;
+        let buffer = await res.arrayBuffer();
+        if (res.status !== 206) {
+          if (buffer.byteLength >= byteRange.end + 1) {
+            buffer = buffer.slice(byteRange.start, byteRange.end + 1);
+          } else if (!(byteRange.start === 0 && buffer.byteLength === byteRange.length)) {
+            throw new Error(`Server ignored Range request for HLS resource ${url}.`);
+          }
+        }
+        if (buffer.byteLength < byteRange.length) {
+          throw new Error(`Incomplete HLS byte range for ${url}.`);
+        }
+        return new Response(buffer, {
+          status: res.status === 206 ? 206 : 200,
+          headers: new Headers(res.headers)
+        });
       };
 
       // parse media-sequence if present; scan the whole playlist so a
       // SAMPLE-AES key is found regardless of tag order.
       let mediaSeq = 0;
-      let hasDRM, drmAbort = false;
+      let hasDRM = false;
+      let drmAbort = false;
       for (const l of rawLines) {
         if (/^#EXT-X-KEY:/i.test(l)) {
-          const method = (l.match(/METHOD=([^,]*)/) || [null, null])[1];
-          if (method && method.toUpperCase().includes("SAMPLE-AES")) {
+          const attrs = parseM3U8Attributes(l);
+          const method = String(attrs.METHOD || '').trim().toUpperCase();
+          if (method.includes("SAMPLE-AES")) {
             hasDRM = true;
           }
         }
@@ -681,6 +793,7 @@ async function downloadM3U8Offline(m3u8Url, fileName, headers, downloadMethod, r
       }
 
       if (hasDRM) {
+        if (signal.aborted) throw createAbortError();
         const promptResult = await requestPopupPrompt(request.requestId, {
           type: 'drmWarning',
           requestId: request.requestId,
@@ -700,21 +813,51 @@ async function downloadM3U8Offline(m3u8Url, fileName, headers, downloadMethod, r
 
       // Build ordered list of playlist "items" so we can process sequentially
       const items = []; // {type: 'key'|'map'|'segment', ...}
+      const lastByteRangeEndByUri = new Map();
+      const parseByteRange = (value, uri) => {
+        const match = /^(\d+)(?:@(\d+))?$/.exec(String(value || '').trim());
+        if (!match) return null;
+        const length = Number(match[1]);
+        if (!Number.isFinite(length) || length <= 0) return null;
+        let start;
+        if (match[2] !== undefined) {
+          start = Number(match[2]);
+        } else {
+          start = lastByteRangeEndByUri.get(uri) || 0;
+        }
+        if (!Number.isFinite(start) || start < 0) return null;
+        const end = start + length - 1;
+        lastByteRangeEndByUri.set(uri, end + 1);
+        return { start, end, length };
+      };
+
+      let pendingByteRange = null;
       for (let i = 0; i < rawLines.length; i++) {
         const line = rawLines[i].trim();
         if (!line) continue;
 
+        if (line.startsWith('#EXT-X-BYTERANGE:')) {
+          pendingByteRange = line.slice('#EXT-X-BYTERANGE:'.length).trim();
+          continue;
+        }
         if (line.startsWith('#EXT-X-KEY')) {
           // capture the full line for attribute parsing later
           items.push({ type: 'key', raw: line });
         } else if (line.startsWith('#EXT-X-MAP')) {
-          items.push({ type: 'map', raw: line });
+          const attrs = parseM3U8Attributes(line);
+          if (!attrs.URI) continue;
+          const mapHref = new URL(attrs.URI, playlistFinalUrl).href;
+          const byteRange = attrs.BYTERANGE ? parseByteRange(attrs.BYTERANGE, mapHref) : null;
+          items.push({ type: 'map', uri: mapHref, byteRange });
         } else if (line.startsWith('#')) {
           // other tags ignored here
           continue;
         } else {
           // segment URI line
-          items.push({ type: 'segment', uri: new URL(line, playlistUrl).href, rawUri: line });
+          const uri = new URL(line, playlistFinalUrl).href;
+          const byteRange = pendingByteRange ? parseByteRange(pendingByteRange, uri) : null;
+          pendingByteRange = null;
+          items.push({ type: 'segment', uri, rawUri: line, byteRange });
         }
       }
 
@@ -757,7 +900,7 @@ async function downloadM3U8Offline(m3u8Url, fileName, headers, downloadMethod, r
 
       // small util: decode key response robustly (raw 16 bytes / base64 / hex)
       async function fetchAndDecodeKey(keyHref, fetchOpts) {
-        const res = await fetchWithCache(keyHref, fetchOpts, skipCache);
+        const res = await fetchWithCache(keyHref, fetchOpts, skipCache, incognito);
         if (!res.ok) {
           throw new Error(`Failed to fetch HLS key ${keyHref}: ${res.status}`);
         }
@@ -819,21 +962,11 @@ async function downloadM3U8Offline(m3u8Url, fileName, headers, downloadMethod, r
         const it = items[idx];
 
         if (it.type === 'key') {
-          // parse attributes: METHOD=..., URI="...", IV=0x...
-          const line = it.raw;
-          const method = (line.match(/METHOD=([^,]*)/) || [null, null])[1];
-          const uriMatch = line.match(/URI="([^"]+)"/);
-          const ivMatch = line.match(/IV=0x([0-9a-fA-F]+)/);
+          const attrs = parseM3U8Attributes(it.raw);
+          const method = String(attrs.METHOD || '').trim().toUpperCase();
+          const keyUri = attrs.URI || '';
 
-          if (!method) {
-            // If method not present, treat it as NONE to be safe
-            currentKeyBuffer = null;
-            currentKeyUri = null;
-            currentKeyIV = null;
-            continue;
-          }
-
-          if (method === 'NONE') {
+          if (!method || method === 'NONE') {
             currentKeyBuffer = null;
             currentKeyUri = null;
             currentKeyIV = null;
@@ -841,55 +974,55 @@ async function downloadM3U8Offline(m3u8Url, fileName, headers, downloadMethod, r
           }
 
           if (method === 'AES-128') {
-            if (!uriMatch) {
+            if (!keyUri) {
               throw new Error('AES-128 key line without URI');
             }
-            const keyHref = new URL(uriMatch[1], playlistUrl).href;
+            const keyHref = new URL(keyUri, playlistFinalUrl).href;
 
             // parse IV if present
-            if (ivMatch) {
-              const ivHex = ivMatch[1];
-              const ivBytes = Uint8Array.from(ivHex.match(/.{1,2}/g).map(b => parseInt(b, 16)));
-              // If shorter than 16, pad left with zeros (shouldn't normally happen)
-              if (ivBytes.length < 16) {
-                const padded = new Uint8Array(16);
-                padded.set(ivBytes, 16 - ivBytes.length);
-                currentKeyIV = padded;
-              } else {
-                currentKeyIV = ivBytes;
+            if (attrs.IV) {
+              let ivHex = String(attrs.IV).trim().replace(/^0x/i, '');
+              if (!/^[0-9a-fA-F]+$/.test(ivHex)) {
+                throw new Error('Invalid AES-128 IV in HLS key line');
               }
+              ivHex = ivHex.padStart(32, '0');
+              if (ivHex.length !== 32) {
+                throw new Error('Invalid AES-128 IV length in HLS key line');
+              }
+              const ivBytes = new Uint8Array(16);
+              for (let i = 0; i < 16; i++) {
+                ivBytes[i] = parseInt(ivHex.substr(i * 2, 2), 16);
+              }
+              currentKeyIV = ivBytes;
             } else {
               currentKeyIV = null; // use sequence-derived IV for segments when needed
             }
 
             // Only fetch key if URI changed (key rotation)
-            if (keyHref !== currentKeyUri) {
+            if (keyHref !== currentKeyUri || !currentKeyBuffer) {
               currentKeyBuffer = await fetchAndDecodeKey(keyHref, fetchOpts);
               currentKeyUri = keyHref;
-
-              // debug
-              try {
-                const kb = new Uint8Array(currentKeyBuffer);
-                console.debug('Fetched HLS key from', keyHref, 'len=', kb.byteLength, 'hex=', Array.from(kb).map(b => b.toString(16).padStart(2, '0')).join(''));
-              } catch (e) { /* ignore */ }
             }
             continue;
           }
 
-          // unsupported METHOD — clear key for safety
-          currentKeyBuffer = null;
-          currentKeyUri = null;
-          currentKeyIV = null;
-          continue;
+          if (method.startsWith('SAMPLE-AES')) {
+            // DRM was already surfaced to the user; do not attempt AES-CBC
+            // decryption on sample-encrypted fragments.
+            currentKeyBuffer = null;
+            currentKeyUri = null;
+            currentKeyIV = null;
+            continue;
+          }
+
+          throw new Error(`Unsupported HLS encryption method: ${method}`);
         }
 
         if (it.type === 'map') {
-          // parse URI
-          const mapUriMatch = it.raw.match(/URI="([^"]+)"/);
-          if (!mapUriMatch) continue;
-          const mapHref = new URL(mapUriMatch[1], playlistUrl).href;
+          const mapHref = it.uri;
+          if (!mapHref) continue;
 
-          const mapRes = await fetchWithCache(mapHref, fetchOpts, skipCache);
+          const mapRes = await fetchHlsResource(mapHref, it.byteRange);
           if (!mapRes.ok) {
             throw new Error(`Failed to fetch HLS init segment ${mapHref}: ${mapRes.status}`);
           }
@@ -923,7 +1056,7 @@ async function downloadM3U8Offline(m3u8Url, fileName, headers, downloadMethod, r
 
         if (it.type === 'segment') {
           // fetch the segment
-          const res = await fetchWithCache(it.uri, fetchOpts, skipCache);
+          const res = await fetchHlsResource(it.uri, it.byteRange);
           if (!res.ok) {
             throw new Error(`Failed to fetch HLS segment ${it.uri}: ${res.status}`);
           }
@@ -951,9 +1084,6 @@ async function downloadM3U8Offline(m3u8Url, fileName, headers, downloadMethod, r
               : makeSequenceIV(seq);
 
             try {
-              console.debug('key hex', Array.from(new Uint8Array(currentKeyBuffer)).map(b => b.toString(16).padStart(2, '0')).join(''), 'iv hex', Array.from(iv).map(b => b.toString(16).padStart(2, '0')).join(''), 'for segment seq', seq, 'url', it.uri);
-              console.debug('iv used for segment:', Array.from(iv).map(b => b.toString(16).padStart(2, '0')).join(''));
-
               arr = await decryptSegment(arr, currentKeyBuffer, iv);
             } catch (e) {
               throw new Error(`Decryption failed for segment ${it.uri}: ${e.message || e}`);
@@ -982,8 +1112,8 @@ async function downloadM3U8Offline(m3u8Url, fileName, headers, downloadMethod, r
     }
 
     async function countSegments(playlistUrl) {
-      const text = await getText(playlistUrl);
-      return text.split(/\r?\n/).filter(line => line && !line.startsWith('#')).length;
+      const { text } = await getText(playlistUrl);
+      return text.split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith('#')).length;
     }
 
     let globalTotalSegments = 0;
@@ -1018,7 +1148,8 @@ async function downloadM3U8Offline(m3u8Url, fileName, headers, downloadMethod, r
     if (await isAndroid() && downloadMethod === 'fetch') {
       for (const track of downloadedTracks) {
         const suffix = downloadedTracks.length > 1 ? getTrackSuffix(track, track.index) : '';
-        await queueAndroidDownload(track.blob, `${baseFileName}${track.type === 'video' ? '_video' : '_audio'}${sanitizeFileName(suffix)}${track.ext}`, request.requestId);
+        const safeSuffix = suffix ? sanitizeFileName(suffix) : '';
+        await queueAndroidDownload(track.blob, `${baseFileName}${track.type === 'video' ? '_video' : '_audio'}${safeSuffix}${track.ext}`, request.requestId);
       }
       for (const [index, audioTrack] of audioUrls.entries()) {
         const audioResult = await downloadSegments(audioTrack.url);
@@ -1027,14 +1158,15 @@ async function downloadM3U8Offline(m3u8Url, fileName, headers, downloadMethod, r
       }
       
       notifyUi({ action: 'downloadComplete', requestId: request.requestId });
-      handleDownloadCompletion(request.requestId);
+      await handleDownloadCompletion(request.requestId);
       return;
     }
 
     for (const track of downloadedTracks) {
       const objectUrl = URL.createObjectURL(track.blob);
       const suffix = downloadedTracks.length > 1 ? getTrackSuffix(track, track.index) : '';
-      const filename = `${baseFileName}${audioUrls.length ? '_video' : ''}${sanitizeFileName(suffix)}${track.ext}`;
+      const safeSuffix = suffix ? sanitizeFileName(suffix) : '';
+      const filename = `${baseFileName}${audioUrls.length ? '_video' : ''}${safeSuffix}${track.ext}`;
       if (downloadMethod === "browser") {
         const downloadId = await browser.downloads.download({ url: objectUrl, filename, incognito });
         revokeBlobUrlWhenDownloadEnds(downloadId, objectUrl);
@@ -1092,7 +1224,7 @@ async function downloadM3U8Offline(m3u8Url, fileName, headers, downloadMethod, r
       }
     }
     notifyUi({ action: 'downloadComplete', requestId: request.requestId });
-    handleDownloadCompletion(request.requestId);
+    await handleDownloadCompletion(request.requestId);
   } catch (e) {
     if (isAbortError(e)) {
       notifyUi({ action: 'downloadCancelled', requestId: request.requestId });
@@ -1101,7 +1233,7 @@ async function downloadM3U8Offline(m3u8Url, fileName, headers, downloadMethod, r
     }
     console.error("Error during M3U8 offline download:", e);
     notifyUi({ action: 'downloadFailed', requestId: request.requestId, message: e.message || String(e) });
-    handleDownloadCompletion(request.requestId, true);
+    await handleDownloadCompletion(request.requestId, true);
     throw e; // Re-throw to allow popup.js to handle it as well
   }
 }
@@ -1162,7 +1294,7 @@ async function selectStreamVariant(playlistLines, baseUrl, options = {}, skipCac
   // Fetch duration for each variant to estimate size
   await Promise.all(variants.map(async (variant) => {
     try {
-      const res = await fetchWithCache(variant.uri, options, skipCache);
+      const res = await fetchWithCache(variant.uri, options, skipCache, !!options.incognito);
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
@@ -1293,34 +1425,50 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
     // --- Helpers
     function sanitizeZipPath(originalPath) {
       if (!originalPath || typeof originalPath !== "string") return originalPath || "";
-      if (/^https?:\/\//i.test(originalPath) || /^\/\//.test(originalPath)) {
+      let pathValue = originalPath;
+      if (/^https?:\/\//i.test(pathValue) || /^\/\//i.test(pathValue)) {
         try {
-          const parsed = new URL(originalPath, "http://example.invalid");
-          const p = parsed.pathname.replace(/^\//, "");
-          return p || parsed.hostname;
+          const parsed = new URL(pathValue, "http://example.invalid");
+          pathValue = parsed.pathname || parsed.hostname;
         } catch (e) {
-          return originalPath.replace(/^https?:\/\//i, "").replace(/[:?#]/g, "_");
+          pathValue = pathValue.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
         }
+      } else {
+        pathValue = pathValue.split(/[?#]/, 1)[0];
       }
-      const pathWithoutParams = originalPath.split(/[?#]/, 1)[0];
-      const parts = pathWithoutParams.split("/");
+      const parts = String(pathValue).split(/[\\/]+/);
       const out = [];
       for (let i = 0; i < parts.length; i++) {
-        const seg = parts[i];
-        if (seg === "" || seg === ".") continue;
-        else if (seg === "..") {
+        let seg = parts[i];
+        if (!seg || seg === ".") continue;
+        if (seg === "..") {
           if (out.length > 0) out.pop();
-          else continue;
-        } else if (seg.includes(":")) {
-          out.push(seg.replace(/[^a-zA-Z0-9._-]/g, "_"));
+          continue;
         }
-        else out.push(seg);
+        // Drop drive prefixes/UNC roots and characters invalid on Windows/ZIP
+        // extractors so a manifest cannot produce Zip Slip entries.
+        seg = seg.replace(/^[A-Za-z]:/, "");
+        seg = seg.replace(/[<>:"|?*\x00-\x1F]/g, "_").trim();
+        seg = seg.replace(/[. ]+$/g, "");
+        if (!seg || seg === "." || seg === "..") continue;
+        out.push(seg);
       }
       if (out.length === 0) {
-        const fallback = pathWithoutParams.split("/").filter(Boolean).slice(-1)[0] || "file";
-        return fallback.replace(/[^a-zA-Z0-9._-]/g, "_");
+        let fallback = String(pathValue).split(/[\\/]/).filter(Boolean).slice(-1)[0] || "file";
+        fallback = fallback.replace(/^[A-Za-z]:/, "").replace(/[<>:"/\\|?*\x00-\x1F]/g, "_").trim();
+        fallback = fallback.replace(/[. ]+$/g, "");
+        if (!fallback || fallback === "." || fallback === "..") return "file";
+        return fallback;
       }
       return out.join("/");
+    }
+
+    function getRepresentationZipPrefix(rep) {
+      return `rep_${sanitizeFileName(String(rep?.id || "unknown"))}/`;
+    }
+
+    function sanitizeRepresentationZipPath(rep, rawPath) {
+      return sanitizeZipPath(`${getRepresentationZipPrefix(rep)}${sanitizeZipPath(String(rawPath || ""))}`);
     }
 
     // Fetch MPD manifest
@@ -1334,9 +1482,10 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
     const manifestUrl = await applySegmentParamOverrides(mpdUrl);
     const resp = downloadMethod === "browser"
       ? await fetch(manifestUrl, manifestFetchOptions)
-      : await fetchWithCache(mpdUrl, manifestFetchOptions, skipCache);
+      : await fetchWithCache(mpdUrl, manifestFetchOptions, skipCache, incognito);
     if (!resp.ok) throw new Error(`Failed to fetch MPD manifest: ${resp.status}.`);
     let mpdXmlText = await resp.text();
+    const mpdFinalUrl = resp.url || mpdUrl;
 
     // Parse MPD
     const parser = new DOMParser();
@@ -1346,6 +1495,7 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
     const hasDRM = !!xmlDoc.getElementsByTagNameNS(NS, "ContentProtection").length;
     let drmAbort = false;
     if (hasDRM) {
+      if (signal.aborted) throw createAbortError();
       const promptResult = await requestPopupPrompt(request.requestId, {
         type: 'drmWarning',
         requestId: request.requestId,
@@ -1368,7 +1518,7 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
     if (!periodList || periodList.length === 0) throw new Error("MPD has no Period entry.");
     if (periodList.length > 1) throw new Error("Multi-period MPD is not supported yet.");
     const period = periodList[0];
-    const mpdBase = getDirectoryUrl(mpdUrl);
+    const mpdBase = getDirectoryUrl(mpdFinalUrl);
 
     // Derive baseURL for ZIP entries
     let baseURLNode = Array.from(period.children).find(node => node.namespaceURI === NS && node.localName === "BaseURL");
@@ -1376,7 +1526,7 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
     if (baseURLForZip) {
       try {
         if (/^(?:https?:)?\/\//i.test(baseURLForZip)) {
-          baseURLForZip = new URL(baseURLForZip, mpdUrl).pathname;
+          baseURLForZip = new URL(baseURLForZip, mpdFinalUrl).pathname;
         }
         baseURLForZip = sanitizeZipPath(baseURLForZip);
       } catch (e) {
@@ -1539,13 +1689,19 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
 
     const videoRepresentations = videoAdaptations.flatMap(adaptation => adaptation.representations);
     const audioRepresentations = audioAdaptations.flatMap(adaptation => adaptation.representations);
+    if (signal.aborted) throw createAbortError();
     const chosenVideoReps = videoRepresentations.length
       ? await selectMPDVideoRepresentation(videoRepresentations, request.requestId, mpdUrl)
       : [];
+    if (signal.aborted) throw createAbortError();
+    if (chosenVideoReps === null) {
+      throw new Error("Download aborted by user during MPD track selection.");
+    }
     const chosenAudioReps = audioRepresentations.length
       ? await selectMPDAudioRepresentation(audioRepresentations, request.requestId, mpdUrl)
       : [];
-    if (chosenVideoReps === null || chosenAudioReps === null) {
+    if (signal.aborted) throw createAbortError();
+    if (chosenAudioReps === null) {
       throw new Error("Download aborted by user during MPD track selection.");
     }
     if (!chosenVideoReps.length && !chosenAudioReps.length) {
@@ -1567,12 +1723,10 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
     // onChunk(receivedBytes, contentLength) — called repeatedly while streaming
     async function fetchWithProgress(url, { onStart, onChunk } = {}) {
       const r = await fetchWithCache(url, {
-        method: request.method,
         headers: Object.fromEntries(headers.map(h => [h.name, h.value])),
         referrer: getRequestReferer(request) || "",
-        body: request.method && request.method !== 'GET' ? getRequestFetchBody(request) : null,
         signal,
-      }, skipCache);
+      }, skipCache, incognito);
       if (!r.ok) throw new Error(`Fetch failed: ${url} (${r.status})`);
 
       const contentLength = Number(r.headers.get("Content-Length")) || 0;
@@ -1600,6 +1754,9 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
       } catch (err) {
         try { reader.cancel(); } catch (e) { }
         throw new Error(`Error reading response stream: ${err?.message || err}`);
+      }
+      if (contentLength > 0 && received < contentLength) {
+        throw new Error(browser.i18n.getMessage("incompleteDownloadError"));
       }
 
       // join chunks
@@ -1634,12 +1791,10 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
             if (!reader) {
               if (signal.aborted) throw createAbortError();
               const response = await fetchWithCache(url, {
-                method: request.method,
                 headers: Object.fromEntries(headers.map(h => [h.name, h.value])),
                 referrer: getRequestReferer(request) || "",
-                body: request.method && request.method !== 'GET' ? getRequestFetchBody(request) : null,
                 signal,
-              }, skipCache);
+              }, skipCache, incognito);
               if (!response.ok) throw new Error(`Fetch failed: ${url} (${response.status})`);
 
               contentLength = Number(response.headers.get("Content-Length")) || 0;
@@ -1654,6 +1809,9 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
             if (signal.aborted) throw createAbortError();
             const { done, value } = await reader.read();
             if (done) {
+              if (contentLength > 0 && received < contentLength) {
+                throw new Error(browser.i18n.getMessage("incompleteDownloadError"));
+              }
               notifyDone();
               controller.close();
               return;
@@ -1685,6 +1843,8 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
       const downloads = [];
       chosenVideoReps.forEach(rep => downloads.push({ rep, label: "video" }));
       chosenAudioReps.forEach(rep => downloads.push({ rep, label: "audio" }));
+      const downloadedVideoFiles = [];
+      const downloadedAudioFiles = [];
       const useSplitTrackWeighting = downloads.length === 2;
 
       // Set up byte-tracking (max will grow as we discover Content-Lengths)
@@ -1762,6 +1922,8 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
 
           const blob = new Blob([buffer]);
           await queueAndroidDownload(blob, filename, request.requestId);
+          if (d.label === "video") downloadedVideoFiles.push(filename);
+          else downloadedAudioFiles.push(filename);
         }
 
         const finalMax = sawUnknownLength ? null : maxBytes;
@@ -1769,11 +1931,19 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
 
         console.log("✅ Direct downloads queued for Android.");
         if(downloads.length > 1) {
-          notifyUi({ action: 'showSplitDownloadDialog', requestId: request.requestId, baseName: baseName, mpdUrl: mpdUrl, downloadMethod: downloadMethod });
+          notifyUi({
+            action: 'showSplitDownloadDialog',
+            requestId: request.requestId,
+            baseName: baseName,
+            videoFiles: downloadedVideoFiles,
+            audioFiles: downloadedAudioFiles,
+            mpdUrl: mpdUrl,
+            downloadMethod: downloadMethod
+          });
         }
         
         notifyUi({ action: 'downloadComplete', requestId: request.requestId });
-        handleDownloadCompletion(request.requestId);
+        await handleDownloadCompletion(request.requestId);
         return;
       }
 
@@ -1850,6 +2020,8 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
           a.remove();
           scheduleBlobUrlRevoke(objectUrl);
         }
+        if (d.label === "video") downloadedVideoFiles.push(filename);
+        else downloadedAudioFiles.push(filename);
       }
 
       // Finalize progress
@@ -1858,11 +2030,19 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
 
       console.log("✅ Direct downloads complete.");
       if(downloads.length > 1) {
-        notifyUi({ action: 'showSplitDownloadDialog', requestId: request.requestId, baseName: baseName, mpdUrl: mpdUrl, downloadMethod: downloadMethod });
+        notifyUi({
+          action: 'showSplitDownloadDialog',
+          requestId: request.requestId,
+          baseName: baseName,
+          videoFiles: downloadedVideoFiles,
+          audioFiles: downloadedAudioFiles,
+          mpdUrl: mpdUrl,
+          downloadMethod: downloadMethod
+        });
       }
       
       notifyUi({ action: 'downloadComplete', requestId: request.requestId });
-      handleDownloadCompletion(request.requestId);
+      await handleDownloadCompletion(request.requestId);
       return;
     }
 
@@ -1874,7 +2054,7 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
       const baseUrl = rep.baseUrl || mpdBase;
       const initPath = tmpl.initialization ? substituteMpdVariables(tmpl.initialization, rep, {}) : null;
       const initUrl = initPath ? new URL(initPath, baseUrl).href : null;
-      const initZipPath = initPath ? sanitizeZipPath(initPath) : null;
+      const initZipPath = initPath ? sanitizeRepresentationZipPath(rep, initPath) : null;
 
       // find template node to examine SegmentTimeline if present
       let repNode = Array.from(xmlDoc.getElementsByTagNameNS(NS, "Representation")).find(r => r.getAttribute("id") === rep.id);
@@ -1907,7 +2087,10 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
             const totalDurationISO = mpdRoot.getAttribute("mediaPresentationDuration");
             const totalSec = parseIsoDuration(totalDurationISO);
             const segLenSec = segLen / (tmpl.timescale || 1);
-            const estimatedCount = Math.ceil(totalSec / segLenSec);
+            if (!Number.isFinite(totalSec) || totalSec <= 0 || !Number.isFinite(segLenSec) || segLenSec <= 0) {
+              throw new Error("Cannot compute $Time$ segments: invalid mediaPresentationDuration or SegmentTemplate duration.");
+            }
+            const estimatedCount = validateDashSegmentCount(Math.ceil(totalSec / segLenSec));
             // Build times as multiples of segLen (in timescale units)
             segmentStartTimes = [];
             for (let i = 0; i < estimatedCount; i++) segmentStartTimes.push(i * segLen);
@@ -1921,7 +2104,7 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
           const t = segmentStartTimes[i];
           const mediaPath = substituteMpdVariables(tmpl.media, rep, { time: t, number: firstIndex + i });
           mediaPaths.push(mediaPath);
-          mediaZipPaths.push(sanitizeZipPath(mediaPath));
+          mediaZipPaths.push(sanitizeRepresentationZipPath(rep, mediaPath));
           segmentUrls.push(new URL(mediaPath, baseUrl).href);
         }
       } else {
@@ -1933,7 +2116,7 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
             const number = (tmpl.startNumber ?? 1) + i;
             const mediaPath = substituteMpdVariables(tmpl.media, rep, { number });
             mediaPaths.push(mediaPath);
-            mediaZipPaths.push(sanitizeZipPath(mediaPath));
+            mediaZipPaths.push(sanitizeRepresentationZipPath(rep, mediaPath));
             segmentUrls.push(new URL(mediaPath, baseUrl).href);
           }
         } else {
@@ -1945,12 +2128,13 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
           // segLenSec: if tmpl.duration is 0/absent this will be 0 => guard
           const segLenSec = (tmpl.duration || 0) / (tmpl.timescale || 1);
           if (!segLenSec || segLenSec <= 0) throw new Error("Cannot compute number-based segments: no SegmentTimeline and duration/timescale missing or zero.");
-          const segmentCount = Math.ceil(totalSec / segLenSec);
+          if (!Number.isFinite(totalSec) || totalSec <= 0) throw new Error("Cannot compute number-based segments: invalid mediaPresentationDuration.");
+          const segmentCount = validateDashSegmentCount(Math.ceil(totalSec / segLenSec));
           for (let i = 0; i < segmentCount; i++) {
             const number = (tmpl.startNumber ?? 1) + i;
             const mediaPath = substituteMpdVariables(tmpl.media, rep, { number });
             mediaPaths.push(mediaPath);
-            mediaZipPaths.push(sanitizeZipPath(mediaPath));
+            mediaZipPaths.push(sanitizeRepresentationZipPath(rep, mediaPath));
             segmentUrls.push(new URL(mediaPath, baseUrl).href);
           }
         }
@@ -2002,17 +2186,17 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
       const baseURLText = repObj.baseURL || "";
       const resolvedUrl = resolveSegmentBaseUrl(repObj, mpdBase);
       let sanitized = sanitizeZipPath(baseURLText || "");
-      if (!sanitized) sanitized = `${baseName}_rep${repObj.id}.mp4`;
+      if (!sanitized) sanitized = sanitizeZipPath(`${baseName}_rep${repObj.id}.mp4`) || "file.mp4";
       else if (!sanitized.match(/\.[a-zA-Z0-9]{1,6}$/)) sanitized = sanitized + `.mp4`;
       tasks.push({ type: "base", rep: repObj, url: resolvedUrl, zipName: sanitized, baseURLText });
     }
     function queueListDownload(repObj) {
       const repBaseUrl = repObj.baseUrl || mpdBase;
       const initUrl = new URL(repObj.initializationUrl, repBaseUrl).href;
-      const initZipPath = sanitizeZipPath(repObj.initializationUrl);
+      const initZipPath = sanitizeRepresentationZipPath(repObj, repObj.initializationUrl);
 
       const segmentUrls = repObj.segmentUrls.map(u => new URL(u, repBaseUrl).href);
-      const segmentZipPaths = repObj.segmentUrls.map(u => sanitizeZipPath(u));
+      const segmentZipPaths = repObj.segmentUrls.map(u => sanitizeRepresentationZipPath(repObj, u));
 
       tasks.push({
         type: "list",
@@ -2055,8 +2239,8 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
           }
           if (mpdFixEnabled) browserRepIdToLocalName[task.rep.id] = {
             type: "template",
-            initialization: initLocalPath,
-            media: prefixedName(sanitizeZipPath(task.rep.segmentTemplate.media))
+            initialization: initLocalPath || null,
+            media: prefixedName(sanitizeRepresentationZipPath(task.rep, task.rep.segmentTemplate.media))
           };
         } else if (task.type === "base") {
           const localPath = allocateUniqueZipPath(prefixedName(task.zipName));
@@ -2155,7 +2339,7 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
             url: pendingObjectUrl || resolvedFileUrl,
             filename: file.path,
             headers: browserDownloadHeaders,
-            method: request.method,
+            method: "GET",
             saveAs: false,
             incognito
           }).then(id => {
@@ -2209,9 +2393,7 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
           const relativePath = folderIndex >= 0
             ? normalizedFilename.slice(folderIndex + folderMarker.length)
             : file.path.slice(downloadFolder.length + 1);
-          browserRepIdToLocalName[file.representationId] = baseURLForZip && relativePath.startsWith(baseURLForZip)
-            ? relativePath.slice(baseURLForZip.length)
-            : relativePath;
+          browserRepIdToLocalName[file.representationId] = relativePath;
         }
         handleProgressUpdate({ action: "updateProgress", requestId: request.requestId, processed: index + 1, total: browserFiles.length + 1, percentage: ((index + 1) / (browserFiles.length + 1)) * 100 });
       }
@@ -2219,6 +2401,10 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
       if (mpdFixEnabled) {
         const selectedRepIds = new Set([...chosenVideoReps, ...chosenAudioReps].map(rep => rep.id));
         pruneToSelectedRepresentations(xmlDoc, NS, selectedRepIds);
+        // Drop original BaseURL elements so the local MPD resolves paths
+        // against its own folder instead of the remote CDN.
+        Array.from(xmlDoc.getElementsByTagNameNS(NS, "BaseURL"))
+          .forEach(node => node.parentElement?.removeChild(node));
         for (const repId in browserRepIdToLocalName) {
           const repNode = Array.from(xmlDoc.getElementsByTagNameNS(NS, "Representation"))
             .find(r => r.getAttribute("id") === repId);
@@ -2234,11 +2420,15 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
             }
             baseNode.textContent = meta;
           } else if (meta.type === "list") {
-            const initNode = repNode.getElementsByTagNameNS(NS, "Initialization")[0];
-            if (initNode) initNode.setAttribute("sourceURL", meta.init);
-            Array.from(repNode.getElementsByTagNameNS(NS, "SegmentURL")).forEach((node, index) => {
-              if (meta.segments[index]) node.setAttribute("media", meta.segments[index]);
-            });
+            const segList = repNode.getElementsByTagNameNS(NS, "SegmentList")[0]
+              || repNode.parentElement?.getElementsByTagNameNS(NS, "SegmentList")[0];
+            if (segList) {
+              const initNode = segList.getElementsByTagNameNS(NS, "Initialization")[0];
+              if (initNode) initNode.setAttribute("sourceURL", meta.init);
+              Array.from(segList.getElementsByTagNameNS(NS, "SegmentURL")).forEach((node, index) => {
+                if (meta.segments[index]) node.setAttribute("media", meta.segments[index]);
+              });
+            }
           } else if (meta.type === "template") {
             const segmentTemplate = repNode.getElementsByTagNameNS(NS, "SegmentTemplate")[0]
               || repNode.parentElement?.getElementsByTagNameNS(NS, "SegmentTemplate")[0];
@@ -2254,9 +2444,9 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
         }
       }
 
-      const manifestBlob = mpdFixEnabled
-        ? new Blob([new XMLSerializer().serializeToString(xmlDoc)], { type: "application/dash+xml" })
-        : null;
+      const manifestBlob = new Blob([
+        mpdFixEnabled ? new XMLSerializer().serializeToString(xmlDoc) : mpdXmlText
+      ], { type: "application/dash+xml" });
       await downloadBrowserFile({
         blob: manifestBlob,
         url: mpdUrl,
@@ -2264,7 +2454,7 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
       }, browserFiles.length);
       handleProgressUpdate({ action: "updateProgress", requestId: request.requestId, processed: browserFiles.length + 1, total: browserFiles.length + 1, percentage: 100 });
       notifyUi({ action: "downloadComplete", requestId: request.requestId });
-      handleDownloadCompletion(request.requestId);
+      await handleDownloadCompletion(request.requestId);
       return;
     }
 
@@ -2312,8 +2502,8 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
         if (mpdFixEnabled) {
           repIdToLocalName[t.rep.id] = {
             type: "template",
-            initialization: initEntryName ? representationLocalPath(initEntryName) : null,
-            media: representationLocalPath(prefixedName(sanitizeZipPath(t.rep.segmentTemplate.media)))
+            initialization: initEntryName || null,
+            media: prefixedName(sanitizeRepresentationZipPath(t.rep, t.rep.segmentTemplate.media))
           };
         }
 
@@ -2352,7 +2542,7 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
         const finalZipName = allocateUniqueZipPath(prefixedName(t.zipName));
         zipEntries.push({ name: finalZipName, input: baseStream });
 
-        if (mpdFixEnabled) repIdToLocalName[t.rep.id] = representationLocalPath(finalZipName);
+        if (mpdFixEnabled) repIdToLocalName[t.rep.id] = finalZipName;
       } else if (t.type === "list") {
         console.log(">>> Preparing SegmentList init:", t.info.initUrl);
         let lastReceivedForFile = 0;
@@ -2389,11 +2579,11 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
           });
           const segmentEntryName = allocateUniqueZipPath(prefixedName(segZipPath));
           zipEntries.push({ name: segmentEntryName, input: buf });
-          actualSegmentPaths.push(representationLocalPath(segmentEntryName));
+          actualSegmentPaths.push(segmentEntryName);
         }
         if (mpdFixEnabled) repIdToLocalName[t.rep.id] = {
           type: "list",
-          init: representationLocalPath(initEntryName),
+          init: initEntryName,
           segments: actualSegmentPaths
         };
       }
@@ -2426,6 +2616,10 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
 
       // Remove unused representations
       pruneToSelectedRepresentations(xmlDoc, NS, selectedRepIds);
+      // Drop all original BaseURL elements so the local MPD resolves paths
+      // against its own folder instead of the remote CDN.
+      Array.from(xmlDoc.getElementsByTagNameNS(NS, "BaseURL"))
+        .forEach(node => node.parentElement?.removeChild(node));
       for (const repId in repIdToLocalName) {
         const repNode = Array.from(xmlDoc.getElementsByTagNameNS(NS, "Representation"))
           .find(r => r.getAttribute("id") === repId);
@@ -2445,17 +2639,21 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
           }
           baseNode.textContent = meta;
         } else if (meta?.type === "list") {
-          const initNode = repNode.getElementsByTagNameNS(NS, "Initialization")[0];
-          if (initNode) {
-            initNode.setAttribute("sourceURL", meta.init);
-          }
-
-          const segNodes = Array.from(repNode.getElementsByTagNameNS(NS, "SegmentURL"));
-          segNodes.forEach((node, idx) => {
-            if (meta.segments[idx]) {
-              node.setAttribute("media", meta.segments[idx]);
+          const segList = repNode.getElementsByTagNameNS(NS, "SegmentList")[0]
+            || repNode.parentElement?.getElementsByTagNameNS(NS, "SegmentList")[0];
+          if (segList) {
+            const initNode = segList.getElementsByTagNameNS(NS, "Initialization")[0];
+            if (initNode) {
+              initNode.setAttribute("sourceURL", meta.init);
             }
-          });
+
+            const segNodes = Array.from(segList.getElementsByTagNameNS(NS, "SegmentURL"));
+            segNodes.forEach((node, idx) => {
+              if (meta.segments[idx]) {
+                node.setAttribute("media", meta.segments[idx]);
+              }
+            });
+          }
         } else if (meta?.type === "template") {
           const segmentTemplate = repNode.getElementsByTagNameNS(NS, "SegmentTemplate")[0]
             || repNode.parentElement?.getElementsByTagNameNS(NS, "SegmentTemplate")[0];
@@ -2490,7 +2688,7 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
     if (await isAndroid() && downloadMethod === 'fetch') {
       await queueAndroidDownload(zipBlob, zipName, request.requestId);
       notifyUi({ action: 'downloadComplete', requestId: request.requestId });
-      handleDownloadCompletion(request.requestId);
+      await handleDownloadCompletion(request.requestId);
       return;
     }
 
@@ -2507,7 +2705,7 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
 
     notifyUi({ action: 'showMPDDownloadCompleteDialog', requestId: request.requestId, baseName: baseName, mpdUrl: mpdUrl, downloadMethod: downloadMethod });
     notifyUi({ action: 'downloadComplete', requestId: request.requestId });
-    handleDownloadCompletion(request.requestId);
+    await handleDownloadCompletion(request.requestId);
 
     // Helper: prefix zip path
     function prefixedName(path) {
@@ -2519,10 +2717,11 @@ async function downloadMPDOffline(mpdUrl, fileName, headers, downloadMethod, req
     if (isAbortError(err)) {
       notifyUi({ action: 'downloadCancelled', requestId: request.requestId });
       await handleDownloadCompletion(request.requestId, false, true);
+      throw new Error('DOWNLOAD_CANCELLED');
     } else {
       console.error("Error during MPD download process:", err);
       notifyUi({ action: 'downloadFailed', requestId: request.requestId, message: err.message || String(err) });
-      handleDownloadCompletion(request.requestId, true, false);
+      await handleDownloadCompletion(request.requestId, true, false);
       throw err; // rethrow to show error popup
     }
   }
@@ -2670,30 +2869,40 @@ async function handleDownloadCompletion(id, failed = false, cancelled = false) {
     return [];
   };
 
-  const completedRaw = await browser.storage.session.get('completedDownloads');
-  const failedRaw = await browser.storage.session.get('failedDownloads');
-  const completedDownloads = toArray(completedRaw?.completedDownloads);
-  const failedDownloads = toArray(failedRaw?.failedDownloads);
+  const updateStatus = async () => {
+    const completedRaw = await browser.storage.session.get('completedDownloads');
+    const failedRaw = await browser.storage.session.get('failedDownloads');
+    const completedDownloads = toArray(completedRaw?.completedDownloads);
+    const failedDownloads = toArray(failedRaw?.failedDownloads);
 
-  // Replace existing entries instead of duplicating when a retry flips status.
-  const existingCompletedIndex = completedDownloads.indexOf(id);
-  if (existingCompletedIndex !== -1) completedDownloads.splice(existingCompletedIndex, 1);
-  const existingFailedIndex = failedDownloads.indexOf(id);
-  if (existingFailedIndex !== -1) failedDownloads.splice(existingFailedIndex, 1);
+    // Replace existing entries instead of duplicating when a retry flips status.
+    const existingCompletedIndex = completedDownloads.indexOf(id);
+    if (existingCompletedIndex !== -1) completedDownloads.splice(existingCompletedIndex, 1);
+    const existingFailedIndex = failedDownloads.indexOf(id);
+    if (existingFailedIndex !== -1) failedDownloads.splice(existingFailedIndex, 1);
 
-  if (!cancelled) {
-    if (!failed) {
-      completedDownloads.push(id);
-    } else {
-      failedDownloads.push(id);
+    if (!cancelled) {
+      if (!failed) {
+        completedDownloads.push(id);
+      } else {
+        failedDownloads.push(id);
+      }
     }
-  }
 
-  await browser.storage.session.set({ completedDownloads, failedDownloads });
+    await browser.storage.session.set({ completedDownloads, failedDownloads });
+  };
+
+  // Serialize the read-modify-write so two downloads finishing at the same
+  // time cannot overwrite each other's completed/failed status.
+  if (typeof withUrlLock === 'function') {
+    await withUrlLock('__downloadStatus__', updateStatus);
+  } else {
+    await updateStatus();
+  }
 }
 
 browser.runtime.onMessage.addListener((message) => {
-  console.log("Received message in content script:", message);
+  console.log("Received message in content script:", message?.action);
   switch (message.action) {
     case 'downloadRawMedia':
       return downloadRawMedia(message.url, message.fileName, message.headers, message.downloadMethod, message.request, message.skipCache, message.incognito).then(() => ({ success: true }))
@@ -2756,6 +2965,9 @@ browser.runtime.onMessage.addListener((message) => {
     }
     case 'refreshBadgeState':
       return refreshExtensionBadge().then(() => ({ success: true }));
+    case 'removeQueuedAndroidDownloads':
+      return removeQueuedAndroidDownloads(message.entries)
+        .then(() => ({ success: true }));
   }
 });
 

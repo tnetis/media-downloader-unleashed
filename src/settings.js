@@ -24,6 +24,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             for (const preferenceKey of dialogPreferenceKeys) {
                 resetValues[preferenceKey] = '0';
             }
+            // These two toggles use '1' as the "show" default.
+            resetValues['show-youtube-alert'] = '1';
+            resetValues['android-incognito-download-warning'] = '1';
 
             await browser.storage.local.set(resetValues);
             mdui.snackbar({

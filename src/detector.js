@@ -17,6 +17,11 @@ if (typeof browser === 'undefined') {
 
 let urlList = ["<all_urls>"];
 let headersSentListener, headersReceivedListener;
+let mimeDetectionEnabled = true;
+let urlDetectionEnabled = true;
+let mediaCacheEnabled = true;
+let mediaCachePrivateEnabled = false;
+let detectionListenersAttached = false;
 
 function replaceContentTypeHeader(headers, mime) {
     const updated = Array.isArray(headers) ? headers.map(h => ({ ...h })) : [];
@@ -57,19 +62,23 @@ async function detectPlainTextMediaMime(blob) {
     return null;
 }
 
-async function storeInCache(url, blob, headers, status) {
-    console.debug("Storing in cache:", url, "status:", status, "headers:", headers);
+async function storeInCache(url, blob, headers, status, incognito = false) {
+    console.debug("Storing in cache:", url, "status:", status);
     try {
+        if (cacheClearPromise) {
+            await cacheClearPromise;
+        }
         const partialState = getResponsePartialState(status, headers);
         if (partialState.isPartial) {
             console.debug("Refusing to cache partial response:", url, "status:", status);
             return;
         }
+        const cacheKey = getCacheKey(url, incognito);
         const db = await openCacheDB();
 
         const cachedItem = await new Promise((resolve, reject) => {
             const tx = db.transaction([STORE_NAME], "readonly");
-            const req = tx.objectStore(STORE_NAME).get(url);
+            const req = tx.objectStore(STORE_NAME).get(cacheKey);
             req.onsuccess = () => resolve(req.result);
             req.onerror = () => reject(req.error);
         });
@@ -80,7 +89,7 @@ async function storeInCache(url, blob, headers, status) {
             : (Array.isArray(cachedItem?.headers) ? cachedItem.headers : []);
 
         const item = {
-            url,
+            url: cacheKey,
             headers: safeHeaders,
             status: status ?? cachedItem?.status ?? "000",
             data: blob || cachedItem?.data || null,
@@ -90,9 +99,8 @@ async function storeInCache(url, blob, headers, status) {
 
         await new Promise((resolve, reject) => {
             const tx = db.transaction([STORE_NAME], "readwrite");
-            const req = tx.objectStore(STORE_NAME).put(item);
-            req.onsuccess = () => resolve();
-            req.onerror = () => reject(req.error);
+            tx.objectStore(STORE_NAME).put(item);
+            tx.oncomplete = () => resolve();
             tx.onabort = () => reject(tx.error);
             tx.onerror = () => reject(tx.error);
         });
@@ -107,10 +115,11 @@ async function removeFromCache(url) {
         await new Promise((resolve, reject) => {
             const tx = db.transaction([STORE_NAME], "readwrite");
             const store = tx.objectStore(STORE_NAME);
-            const req = store.delete(url);
-
-            req.onsuccess = () => resolve();
-            req.onerror = () => reject(req.error);
+            store.delete(getCacheKey(url, false));
+            store.delete(getCacheKey(url, true));
+            tx.oncomplete = () => resolve();
+            tx.onabort = () => reject(tx.error);
+            tx.onerror = () => reject(tx.error);
         });
     } catch (e) {
         console.error("Failed to remove from cache:", e);
@@ -142,6 +151,32 @@ function withUrlLock(url, task) {
 // Response headers and bodies can arrive in either order.
 const temporaryResponseMetaMap = new Map();
 const pendingResponseBodies = new Map();
+// Track requestIds whose response has already been observed so a slow
+// onSendHeaders handler (e.g. awaiting tabs.get) cannot add a stale
+// placeholder after onHeadersReceived already handled/redirected it.
+const recentlyReceivedResponses = new Map();
+
+function markResponseReceived(requestId) {
+    if (requestId === undefined || requestId === null) return;
+    const now = Date.now();
+    recentlyReceivedResponses.set(requestId, now);
+    if (recentlyReceivedResponses.size > 2000) {
+        for (const [id, timestamp] of recentlyReceivedResponses) {
+            if (now - timestamp > 60000) recentlyReceivedResponses.delete(id);
+        }
+    }
+}
+
+function hasRecentResponse(requestId) {
+    if (requestId === undefined || requestId === null) return false;
+    const timestamp = recentlyReceivedResponses.get(requestId);
+    if (timestamp === undefined) return false;
+    if (Date.now() - timestamp > 60000) {
+        recentlyReceivedResponses.delete(requestId);
+        return false;
+    }
+    return true;
+}
 
 // Use requestId + URL to keep redirect hops separate.
 function getResponseKey(requestId, url) {
@@ -355,7 +390,7 @@ function recordParamDiff(urlString) {
                     existing.example = existing.example || urlString;
                     map[dirKey] = existing;
                     await browser.storage.session.set({ segmentParamOverrides: map });
-                    console.log('Detected extra query params for', dirKey, 'added', newExtra);
+                    console.log('Detected extra query params for', dirKey, 'keys:', Object.keys(newExtra));
                 } else if (!existing.observedParams || existing.observedParams.length === 0) {
                     existing.observedParams = keys;
                     existing.lastSeen = Date.now();
@@ -398,24 +433,29 @@ function arrayBufferToBase64(buffer) {
 }
 
 let beforeRequestListener, beforeSendHeadersListener;
+let cacheClearPromise = null;
 
-async function clearCacheOncePerSession() {
-    try {
-        const initState = await browser.storage.session.get('cacheInitialized');
-        if (initState.cacheInitialized) return;
-        const db = await openCacheDB();
-        await new Promise((resolve, reject) => {
-            const tx = db.transaction([STORE_NAME, QUEUED_DOWNLOADS_STORE], "readwrite");
-            tx.objectStore(STORE_NAME).clear();
-            tx.objectStore(QUEUED_DOWNLOADS_STORE).clear();
-            tx.oncomplete = () => resolve();
-            tx.onerror = () => reject(tx.error);
-            tx.onabort = () => reject(tx.error);
-        });
-        await browser.storage.session.set({ cacheInitialized: true });
-    } catch (e) {
-        console.error("Failed to clear IndexedDB cache on init:", e);
-    }
+function clearCacheOncePerSession() {
+    if (cacheClearPromise) return cacheClearPromise;
+    cacheClearPromise = (async () => {
+        try {
+            const initState = await browser.storage.session.get('cacheInitialized');
+            if (initState.cacheInitialized) return;
+            const db = await openCacheDB();
+            await new Promise((resolve, reject) => {
+                const tx = db.transaction([STORE_NAME, QUEUED_DOWNLOADS_STORE], "readwrite");
+                tx.objectStore(STORE_NAME).clear();
+                tx.objectStore(QUEUED_DOWNLOADS_STORE).clear();
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => reject(tx.error);
+                tx.onabort = () => reject(tx.error);
+            });
+            await browser.storage.session.set({ cacheInitialized: true });
+        } catch (e) {
+            console.error("Failed to clear IndexedDB cache on init:", e);
+        }
+    })();
+    return cacheClearPromise;
 }
 
 function initListener() {
@@ -423,30 +463,16 @@ function initListener() {
     // Event pages reload their background scripts during the session, and
     // clearing on every reload would throw away valid cached responses.
     void clearCacheOncePerSession();
+    void initCacheState();
 
-    getSettings(function (settings) {
-        const mimeEnabled = !!settings.mimeDetection;
-        const urlEnabled = !!settings.urlDetection;
-        const mediaCacheEnabled = !!settings.mediaCache;
-        const mediaCachePrivateEnabled = !!settings.mediaCachePrivate;
+    // Event page listeners must be attached synchronously during script
+    // evaluation; waiting for storage settings would miss the event that
+    // woke the event page. Settings are loaded asynchronously and applied to
+    // the flags read by the handlers.
+    if (detectionListenersAttached) return;
+    detectionListenersAttached = true;
 
-        console.log('initListener settings: mimeEnabled=', mimeEnabled, 'urlEnabled=', urlEnabled);
-
-        if (headersSentListener) {
-            try { browser.webRequest.onSendHeaders.removeListener(headersSentListener); } catch (e) { }
-        }
-        if (beforeSendHeadersListener) {
-            try { browser.webRequest.onBeforeSendHeaders.removeListener(beforeSendHeadersListener); } catch (e) { }
-        }
-        if (headersReceivedListener) {
-            try { browser.webRequest.onHeadersReceived.removeListener(headersReceivedListener); } catch (e) { }
-        }
-        if (beforeRequestListener) {
-            try { browser.webRequest.onBeforeRequest.removeListener(beforeRequestListener); } catch (e) { }
-            beforeRequestListener = null;
-        }
-
-        beforeRequestListener = function (details) {
+    beforeRequestListener = function (details) {
             try {
                 if (!details || !details.requestBody) return;
                 const protocol = new URL(details.originUrl || details.url).protocol;
@@ -505,7 +531,12 @@ function initListener() {
             if (protocol === 'moz-extension:' || protocol === 'chrome-extension:') {
                 try {
                     const cookie = await browser.storage.session.get(details.url).then(result => {
-                        return result[details.url]?.[0]?.cookie || '';
+                        const entries = Array.isArray(result?.[details.url]) ? result[details.url] : [];
+                        for (let i = entries.length - 1; i >= 0; i--) {
+                            const value = entries[i]?.cookie;
+                            if (typeof value === 'string' && value) return value;
+                        }
+                        return '';
                     });
                     if (cookie) {
                         if (!details.requestHeaders.some(h => h.name.toLowerCase() === 'cookie')) {
@@ -524,8 +555,6 @@ function initListener() {
                     console.error("Error adding Cookie header to extension request:", e);
                 }
             } else {
-                console.debug("Details:", details);
-
                 const cookie = details.requestHeaders.find(h => h.name.toLowerCase() === 'cookie')?.value || '';
                 temporaryCookieMap.set(details.requestId, cookie);
             }
@@ -556,7 +585,8 @@ function initListener() {
                 // added later in onHeadersReceived if their MIME matches.
                 // When only URL detection is on, only matching URLs should
                 // be saved at all.
-                const shouldSaveOnSend = (!mimeEnabled && !urlEnabled) || (urlEnabled && urlMatches);
+                const shouldSaveOnSend = (!mimeDetectionEnabled && !urlDetectionEnabled) ||
+                    (urlDetectionEnabled && urlMatches);
                 if (!shouldSaveOnSend) {
                     return;
                 }
@@ -590,6 +620,11 @@ function initListener() {
                 };
 
                 await withUrlLock(details.url, async () => {
+                    if (hasRecentResponse(details.requestId)) {
+                        // onHeadersReceived already handled this response
+                        // (or it was a redirect).
+                        return;
+                    }
                     const stored = await browser.storage.session.get(details.url);
                     let existingRequests = Array.isArray(stored?.[details.url]) ? stored[details.url] : [];
 
@@ -604,10 +639,14 @@ function initListener() {
                         console.warn("Removed oldest request to maintain limit of 1000 for", details.url);
                     }
 
-                    existingRequests.push(mediaRequest);
+                    // onHeadersReceived may have already created the entry for
+                    // this request while onSendHeaders was awaiting async data.
+                    if (!existingRequests.some(request => request.requestId === details.requestId)) {
+                        existingRequests.push(mediaRequest);
+                    }
                     await browser.storage.session.set({ [details.url]: existingRequests });
                 });
-                console.log('Media request intercepted (onSendHeaders):', mediaRequest);
+                console.debug('Media request intercepted (onSendHeaders):', mediaRequest.requestId, mediaRequest.method, mediaRequest.url);
                 try { recordParamDiff(details.url); } catch (e) { console.debug('recordParamDiff failed (onSendHeaders)', e); }
             } catch (e) {
                 console.error("Error in onSendHeaders handler:", e);
@@ -627,6 +666,7 @@ function initListener() {
             if (protocol === 'moz-extension:' || protocol === 'chrome-extension:') {
                 return;
             }
+            markResponseReceived(details.requestId);
 
             try {
                 let responseHeaders = details.responseHeaders || [];
@@ -690,6 +730,7 @@ function initListener() {
                         "status:",
                         details.statusCode
                     );
+                    await removeSessionRequest(details.url, details.requestId);
 
                     return;
                 }
@@ -722,9 +763,6 @@ function initListener() {
                 if (userSettings.mimeDetection && !mimeMatches && !(userSettings.urlDetection && urlMatches)) {
                     console.debug("Skipping cache for non-media MIME:", details.url);
                     await removeSessionRequest(details.url, details.requestId);
-                    removeFromCache(details.url).catch(e => {
-                        console.error("Failed to remove from cache for non-media MIME:", details.url, e);
-                    });
                     return;
                 }
 
@@ -760,17 +798,23 @@ function initListener() {
                     let updated = false;
                     let addedNew = false;
 
-                    for (let request of existingRequests) {
-                        if (!request.size && (!request.responseHeaders || request.responseHeaders === null)) {
-                            request.size = size;
-                            request.responseHeaders = responseHeaders;
-                            request.timeStamp = details.timeStamp;
-                            request.responseStatus = details.statusCode;
-                            request.isPartialResponse = partialState.isPartial;
-                            request.contentRange = partialState.contentRangeHeader || null;
-                            updated = true;
-                            break;
-                        }
+                    // Match by requestId: several concurrent requests can share
+                    // the same URL (e.g. Range/stream requests), and updating
+                    // the first unmatched placeholder would attach these
+                    // response headers to the wrong request.
+                    const placeholderRequest = existingRequests.find(request =>
+                        request.requestId === details.requestId &&
+                        !request.size &&
+                        (!request.responseHeaders || request.responseHeaders === null)
+                    );
+                    if (placeholderRequest) {
+                        placeholderRequest.size = size;
+                        placeholderRequest.responseHeaders = responseHeaders;
+                        placeholderRequest.timeStamp = details.timeStamp;
+                        placeholderRequest.responseStatus = details.statusCode;
+                        placeholderRequest.isPartialResponse = partialState.isPartial;
+                        placeholderRequest.contentRange = partialState.contentRangeHeader || null;
+                        updated = true;
                     }
 
                     if (!updated && shouldSaveNow) {
@@ -793,9 +837,9 @@ function initListener() {
 
                         existingRequests.push(mediaRequest);
                         addedNew = true;
-                        console.log('Media request added (onHeadersReceived):', mediaRequest);
+                        console.debug('Media request added (onHeadersReceived):', mediaRequest.requestId, mediaRequest.method, mediaRequest.url);
                     } else if (updated) {
-                        console.log('Media response updated (onHeadersReceived) for', details.url);
+                        console.debug('Media response updated (onHeadersReceived) for', details.url);
                     }
 
                     if (existingRequests.length > 0) {
@@ -816,7 +860,6 @@ function initListener() {
             { urls: urlList },
             ['responseHeaders']
         );
-    });
 }
 
 // Send media request data to the popup
@@ -829,6 +872,7 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
             delete items['pendingPopupState'];
             delete items['segmentParamOverrides'];
             delete items['cacheInitialized'];
+            delete items['ongoingDownloadsState'];
 
             const requestedTabId = parseInt(message.tabId, 10);
             if (Number.isFinite(requestedTabId)) {
@@ -855,10 +899,11 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     if (message && message.action === 'readCachedBodyText') {
         const url = message.url;
+        const cacheKey = getCacheKey(url, !!message.incognito);
         openCacheDB().then(db => {
             const tx = db.transaction([STORE_NAME], "readonly");
             const store = tx.objectStore(STORE_NAME);
-            const request = store.get(url);
+            const request = store.get(cacheKey);
 
             request.onsuccess = async function (event) {
                 const cachedItem = event.target.result;
@@ -900,32 +945,25 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
                     'queuedAndroidDownloads',
                     'pendingPopupState',
                     'segmentParamOverrides',
-                    'cacheInitialized'
+                    'cacheInitialized',
+                    'ongoingDownloadsState'
                 ]);
-                const keysToRemove = [];
-                const updates = {};
-
-                for (const key of Object.keys(items)) {
-                    if (preservedKeys.has(key)) continue;
-                    const value = items[key];
+                const keysToClear = Object.keys(items).filter(key => !preservedKeys.has(key));
+                await Promise.all(keysToClear.map(key => withUrlLock(key, async () => {
+                    const current = await browser.storage.session.get(key);
+                    const value = current?.[key];
+                    if (value === undefined) return;
                     if (!Array.isArray(value)) {
-                        keysToRemove.push(key);
-                        continue;
+                        await browser.storage.session.remove(key);
+                        return;
                     }
                     const filteredRequests = value.filter(r => r && ongoingIDs.has(r.requestId));
                     if (filteredRequests.length > 0) {
-                        updates[key] = filteredRequests;
+                        await browser.storage.session.set({ [key]: filteredRequests });
                     } else {
-                        keysToRemove.push(key);
+                        await browser.storage.session.remove(key);
                     }
-                }
-
-                if (Object.keys(updates).length > 0) {
-                    await browser.storage.session.set(updates);
-                }
-                if (keysToRemove.length > 0) {
-                    await browser.storage.session.remove(keysToRemove);
-                }
+                })));
             } catch (e) {
                 console.error("Failed to clear session storage:", e);
             }
@@ -940,7 +978,8 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
                     request.onsuccess = function (event) {
                         const cursor = event.target.result;
                         if (cursor) {
-                            if (!ongoingURLs.has(cursor.value.url)) {
+                            const originalUrl = getCacheUrlFromKey(cursor.value?.url);
+                            if (!ongoingURLs.has(originalUrl)) {
                                 store.delete(cursor.primaryKey);
                             }
                             cursor.continue();
@@ -1011,8 +1050,6 @@ browser.runtime.setUninstallURL(`${extensionHomepage}/issues/new?template=bug_re
 // ------------------------------------------------------------------------------
 
 let cacheListener = null;
-let mediaCacheEnabled = false;
-let mediaCachePrivateEnabled = false;
 
 // helper to safely remove current listener
 function detachCacheListener() {
@@ -1207,7 +1244,8 @@ async function processPendingCapturedResponse(requestId, url) {
             responseUrl,
             storedBlob,
             finalHeaders,
-            statusCode
+            statusCode,
+            isIncognito
         );
 
         console.log(
@@ -1263,11 +1301,29 @@ function attachCacheListener() {
 
     cacheListener = (details) => {
         try {
+            // Do not intercept requests initiated by the extension itself
+            // (downloads, preview fetches): their bodies are already handled
+            // by the caller and buffering them again can exhaust memory.
+            try {
+                const protocol = new URL(details.originUrl || details.url).protocol;
+                if (protocol === 'moz-extension:' || protocol === 'chrome-extension:') {
+                    return;
+                }
+            } catch (e) {
+                return;
+            }
+
             let filter;
 
             try {
                 filter = browser.webRequest.filterResponseData(details.requestId);
             } catch (e) {
+                const key = getResponseKey(details.requestId, details.url);
+                pendingResponseBodies.delete(key);
+                temporaryResponseMetaMap.delete(key);
+                temporaryRequestBodyMap.delete(details.requestId);
+                temporaryHeaderMap.delete(details.requestId);
+                temporaryCookieMap.delete(details.requestId);
                 console.warn("filterResponseData failed for requestId", details.requestId, e);
                 return;
             }
@@ -1408,18 +1464,15 @@ function attachCacheListener() {
     console.debug("Cache listener attached.");
 }
 
-// read initial setting from storage and attach/detach accordingly
+// Read initial settings from storage. The cache listener is attached
+// synchronously below so event-page startup never misses the first request.
 async function initCacheState() {
     try {
-        const resCache = await browser.storage.local.get('media-cache');
-        // Match getSettings()/settings.js: media cache defaults to enabled.
-        const enabled = !Object.prototype.hasOwnProperty.call(resCache, 'media-cache')
-            || !!isFlagEnabled(resCache['media-cache']);
-        mediaCacheEnabled = enabled;
-
-        const resCachePrivate = await browser.storage.local.get('media-cache-private');
-        const enabledPrivate = !!isFlagEnabled(resCachePrivate['media-cache-private']);
-        mediaCachePrivateEnabled = enabledPrivate;
+        const settings = await getExtensionSettings();
+        mediaCacheEnabled = !!settings.mediaCache;
+        mediaCachePrivateEnabled = !!settings.mediaCachePrivate;
+        mimeDetectionEnabled = !!settings.mimeDetection;
+        urlDetectionEnabled = !!settings.urlDetection;
 
         console.debug(
             "Initialized cache state, with cache",
@@ -1427,30 +1480,35 @@ async function initCacheState() {
             "and private cache",
             mediaCachePrivateEnabled
         );
-
-        attachCacheListener();
     } catch (e) {
         console.error("Failed to read media-cache setting:", e);
         mediaCacheEnabled = false;
         mediaCachePrivateEnabled = false;
-        detachCacheListener();
     }
 }
 
-// watch for runtime changes to storage and update attachment immediately
+// watch for runtime changes to storage and update flags immediately
 browser.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
     if (Object.prototype.hasOwnProperty.call(changes, 'media-cache')) {
         const newValue = changes['media-cache'].newValue;
-        const newEnabled = newValue === undefined ? true : !!isFlagEnabled(newValue);
-        mediaCacheEnabled = newEnabled;
+        mediaCacheEnabled = newValue === undefined ? true : !!isFlagEnabled(newValue);
         console.debug("Changed media cache to", mediaCacheEnabled);
     }
 
     if (Object.prototype.hasOwnProperty.call(changes, 'media-cache-private')) {
-        const newEnabled = !!isFlagEnabled(changes['media-cache-private'].newValue);
-        mediaCachePrivateEnabled = newEnabled;
+        mediaCachePrivateEnabled = !!isFlagEnabled(changes['media-cache-private'].newValue);
         console.debug("Changed private media cache to", mediaCachePrivateEnabled);
+    }
+
+    if (Object.prototype.hasOwnProperty.call(changes, 'mime-detection')) {
+        const newValue = changes['mime-detection'].newValue;
+        mimeDetectionEnabled = newValue === undefined ? true : !!isFlagEnabled(newValue);
+    }
+
+    if (Object.prototype.hasOwnProperty.call(changes, 'url-detection')) {
+        const newValue = changes['url-detection'].newValue;
+        urlDetectionEnabled = newValue === undefined ? true : !!isFlagEnabled(newValue);
     }
 });
 
@@ -1461,5 +1519,5 @@ browser.runtime.onMessage.addListener((message) => {
     }
 });
 
-// do initial setup
-initCacheState();
+// Attach synchronously during top-level script evaluation (MV3 event page).
+attachCacheListener();

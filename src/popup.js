@@ -52,7 +52,7 @@ function getMediaGroupKey(url) {
       .filter(([key]) => !VOLATILE_MEDIA_QUERY_KEYS.has(key.toLowerCase()))
       .sort(([a], [b]) => a.localeCompare(b));
     const search = params.length ? `?${new URLSearchParams(params).toString()}` : '';
-    return `${parsed.origin}${parsed.pathname}${search}`.toLowerCase();
+    return `${parsed.origin}${parsed.pathname}${search}`;
   } catch (error) {
     return normalizeUrlForComparison(url);
   }
@@ -229,15 +229,20 @@ document.addEventListener('DOMContentLoaded', () => {
 
 });
 
+let queuedAndroidProcessing = false;
+
 /**
  * Trigger queued Android downloads if any exist
  */
 async function triggerQueuedAndroidDownloadsIfAny() {
+  if (queuedAndroidProcessing) return;
+  queuedAndroidProcessing = true;
   try {
-    const queuedDownloads = await browser.storage.session.get('queuedAndroidDownloads').then(r => r.queuedAndroidDownloads || []);
+    const queuedDownloads = await browser.storage.session.get('queuedAndroidDownloads')
+      .then(r => Array.isArray(r.queuedAndroidDownloads) ? r.queuedAndroidDownloads : []);
     if (queuedDownloads.length > 0) {
       console.log(`Triggering ${queuedDownloads.length} queued Android downloads`);
-      const remainingDownloads = [];
+      const processedEntries = [];
       for (const download of queuedDownloads) {
         let blobUrl = download.blobUrl || null;
         let createdObjectUrl = false;
@@ -257,6 +262,7 @@ async function triggerQueuedAndroidDownloadsIfAny() {
           if (download.key && typeof deleteQueuedDownloadBlob === 'function') {
             deleteQueuedDownloadBlob(download.key).catch(() => {});
           }
+          processedEntries.push({ key: download.key, requestId: download.requestId, timestamp: download.timestamp });
           continue;
         }
 
@@ -270,9 +276,9 @@ async function triggerQueuedAndroidDownloadsIfAny() {
           if (download.key && typeof deleteQueuedDownloadBlob === 'function') {
             deleteQueuedDownloadBlob(download.key).catch(() => {});
           }
+          processedEntries.push({ key: download.key, requestId: download.requestId, timestamp: download.timestamp });
         } catch (error) {
           console.error('Could not trigger queued download:', error);
-          remainingDownloads.push(download);
           if (createdObjectUrl) {
             URL.revokeObjectURL(blobUrl);
           }
@@ -287,15 +293,23 @@ async function triggerQueuedAndroidDownloadsIfAny() {
           try { URL.revokeObjectURL(blobUrl); } catch (error) { console.warn('Could not revoke queued download URL:', error); }
         }, 60000);
       }
-      await browser.storage.session.set({ queuedAndroidDownloads: remainingDownloads });
-      try {
-        await browser.runtime.sendMessage({ action: 'refreshBadgeState' });
-      } catch (error) {
-        console.warn('Could not refresh badge after queued downloads:', error);
+      if (processedEntries.length > 0) {
+        try {
+          // Let the background remove only the entries processed here,
+          // serialized with new enqueues so concurrent tracks are not lost.
+          await browser.runtime.sendMessage({
+            action: 'removeQueuedAndroidDownloads',
+            entries: processedEntries
+          });
+        } catch (error) {
+          console.warn('Could not remove processed queued downloads:', error);
+        }
       }
     }
   } catch (error) {
     console.error('Error triggering queued Android downloads:', error);
+  } finally {
+    queuedAndroidProcessing = false;
   }
 }
 
@@ -396,10 +410,11 @@ function showDialog(message, title = null, errorData = null) {
 
   dialog.appendChild(titleElement);
 
-  //Add the message to the dialog
+  //Add the message to the dialog. Error messages can contain
+  //semi-controlled text (URLs, exception messages), so never render them as HTML.
   const messageElement = document.createElement('div');
   messageElement.setAttribute('slot', 'description');
-  messageElement.innerHTML = message;
+  messageElement.textContent = String(message ?? '');
   dialog.appendChild(messageElement);
 
   //Add an buttons to the dialog
@@ -683,7 +698,11 @@ function isManifestRequest(url, request) {
 
 // Read the cached response body for a manifest URL from IndexedDB. This is used to extract segment URLs for DASH and HLS streams, as the manifest file contains the list of segments to download.
 async function readCachedManifestText(url) {
-  return await browser.runtime.sendMessage({ action: 'readCachedBodyText', url });
+  return await browser.runtime.sendMessage({
+    action: 'readCachedBodyText',
+    url,
+    incognito: !!browser.extension?.inIncognitoContext
+  });
 }
 
 // Build an index of manifest URLs and their associated segment URLs for all media requests. This is used to determine which segment URLs should be hidden from the user interface, as they are part of a manifest-based stream.
@@ -707,6 +726,13 @@ async function buildManifestSegmentIndex(mediaRequests) {
       if (!manifestText) return;
 
       const segmentUrls = collectSegmentUrlsFromManifest(manifestText, url);
+      if (segmentUrls.size === 0) {
+        // Master playlists and manifests with byte-range/SegmentBase
+        // references do not enumerate segment URLs. Do not mark the origin as
+        // fully indexed in that case: shouldHideSegment() would skip its
+        // extension/content-type fallbacks for every resource on the origin.
+        return;
+      }
       const existing = manifestIndex.get(origin) || { hasReadableManifest: false, segments: new Set() };
       existing.hasReadableManifest = true;
       for (const segmentUrl of segmentUrls) {
@@ -807,15 +833,22 @@ let downloadActivityRefreshTimer = null;
 function scheduleDownloadActivityRefresh() {
   const navbar = document.getElementById('navbar');
   if (!navbar || navbar.value !== 'downloads') return;
-  clearTimeout(downloadActivityRefreshTimer);
-  downloadActivityRefreshTimer = setTimeout(() => refreshDownloadActivityList(), 250);
+  // Throttle instead of debouncing so continuous progress messages still
+  // refresh the list regularly.
+  if (downloadActivityRefreshTimer) return;
+  downloadActivityRefreshTimer = setTimeout(() => {
+    downloadActivityRefreshTimer = null;
+    void refreshDownloadActivityList();
+  }, 250);
 }
 
+let downloadActivityRefreshCounter = 0;
+
 async function refreshDownloadActivityList() {
+  const refreshToken = ++downloadActivityRefreshCounter;
   const list = document.getElementById('download-activity-list');
   const emptyState = document.getElementById('downloads-empty-state');
   if (!list || !emptyState) return;
-  list.innerHTML = '';
 
   let ongoingDownloads = [];
   let queuedDownloads = [];
@@ -830,6 +863,8 @@ async function refreshDownloadActivityList() {
   } catch (error) {
     console.warn('Could not get queued downloads:', error);
   }
+  if (refreshToken !== downloadActivityRefreshCounter) return;
+  list.innerHTML = '';
 
   if (ongoingDownloads.length === 0 && queuedDownloads.length === 0) {
     emptyState.hidden = false;
@@ -1029,12 +1064,15 @@ function loadMediaList() {
         continue;
       }
 
-      const sortedRequests = [...requests].sort((a, b) =>
+      // Pick the best request for display, but keep the original array order
+      // for size-selector indices so downloads/previews resolve to the same
+      // request stored by the background.
+      const primaryRequest = [...requests].sort((a, b) =>
         Number(isRequestPartialResponse(a)) - Number(isRequestPartialResponse(b)) ||
         (parseInt(b?.size, 10) || 0) - (parseInt(a?.size, 10) || 0) ||
         (Number(b?.timeStamp) || 0) - (Number(a?.timeStamp) || 0)
-      );
-      const firstRequest = sortedRequests[0];
+      )[0] || requests[0];
+      const firstRequest = primaryRequest;
       const contentType = getHeaderValue(firstRequest?.responseHeaders, 'content-type').toLowerCase();
       let mimeMatch = false;
       if (useMimeDetection && Array.isArray(firstRequest?.responseHeaders)) {
@@ -1067,13 +1105,14 @@ function loadMediaList() {
         continue;
       }
 
-      const requestSizes = sortedRequests.map(request => parseInt(request?.size, 10) || 0);
-      const isPartial = sortedRequests.length > 0 && sortedRequests.every(request => isRequestPartialResponse(request));
+      const requestSizes = requests.map(request => parseInt(request?.size, 10) || 0);
+      const isPartial = requests.length > 0 && requests.every(request => isRequestPartialResponse(request));
       const isManifest = isManifestRequest(url, firstRequest);
 
       entries.push({
         url,
-        requests: sortedRequests,
+        requests,
+        primaryRequest,
         mediaURL,
         kind,
         displayName,
@@ -1082,7 +1121,7 @@ function loadMediaList() {
         size: requestSizes.length ? Math.max(...requestSizes) : 0,
         isPartial,
         isManifest,
-        isFromCurrentTab: Number.isFinite(currentTabId) && sortedRequests.some(request => request.tabId === currentTabId)
+        isFromCurrentTab: Number.isFinite(currentTabId) && requests.some(request => request.tabId === currentTabId)
       });
     }
 
@@ -1166,7 +1205,7 @@ function loadMediaList() {
 
     const renderMediaEntry = async (entry) => {
       const { url, requests, mediaURL, kind } = entry;
-      const firstRequest = requests[0];
+      const firstRequest = entry.primaryRequest || requests[0];
 
       let iconId = 'media-file';
       if (kind === 'stream') {
@@ -1265,7 +1304,10 @@ function loadMediaList() {
       const ongoingRequest = matchingOngoing
         ? requests.find(request => request.requestId === matchingOngoing.requestId)
         : null;
-      const selectedInitialIndex = ongoingRequest ? requests.indexOf(ongoingRequest) : 0;
+      const primaryRequestIndex = firstRequest ? requests.indexOf(firstRequest) : -1;
+      const selectedInitialIndex = ongoingRequest
+        ? requests.indexOf(ongoingRequest)
+        : (primaryRequestIndex >= 0 ? primaryRequestIndex : 0);
 
       requests.forEach((request, requestIndex) => {
         const option = document.createElement('mdui-menu-item');
@@ -1352,11 +1394,13 @@ function loadMediaList() {
         const parsedIndex = parseInt(sizeSelect.value, 10);
         const selectedSizeIndex = Number.isInteger(parsedIndex) && parsedIndex >= 0 && parsedIndex < requests.length ? parsedIndex : 0;
         const pathname = mediaURL.pathname.toLowerCase();
+        const streamMimePatterns = ["applicationvndapplempegurl", "applicationxmpegurl", "applicationdashxml"];
         let isStream = streamExtensions.some(ext => pathname.endsWith(ext)) ||
-          (firstRequest?.responseHeaders || []).some(header =>
-            header && typeof header.name === 'string' && header.name.toLowerCase() === "content-type" &&
-            (header.value.includes("application/x-mpegURL") || header.value.includes("application/vnd.apple.mpegurl") || header.value.includes("application/dash+xml"))
-          );
+          (firstRequest?.responseHeaders || []).some(header => {
+            if (!header || typeof header.name !== 'string' || header.name.toLowerCase() !== "content-type") return false;
+            const normalized = normalizeContentType(header.value);
+            return streamMimePatterns.some(pattern => normalized.includes(pattern));
+          });
         if (isStream && pathname.endsWith('.mpd')) {
           isStream = '';
         }
@@ -1575,20 +1619,17 @@ async function shouldDownload() {
         description: browser.i18n.getMessage("androidIncognitoDownloadMessage"),
         confirmText: browser.i18n.getMessage("androidIncognitoDownloadOkButton"),
         cancelText: browser.i18n.getMessage("cancelButton"),
-        onConfirm: () => {
+        onConfirm: async (checked) => {
+          // Persist only when the user actually confirms the download.
+          await browser.storage.local.set({
+            'android-incognito-download-warning': checked ? '0' : '1'
+          });
           resolve(true); // User confirmed, proceed with download
         },
         onCancel: () => {
           resolve(false); // User cancelled, do not proceed with download
         },
         showDontShowAgainCheckbox: true,
-        onDontShowAgainChange: async (checked) => {
-          if (checked) {
-            await browser.storage.local.set({ 'android-incognito-download-warning': '0' });
-          } else {
-            await browser.storage.local.set({ 'android-incognito-download-warning': '1' });
-          }
-        },
       });
     });
   } else {
@@ -1604,6 +1645,17 @@ async function shouldDownload() {
 * @returns {Promise<void>} A promise that resolves when the download is complete or fails
 */
 async function downloadFile(url, fileName = null, mediaDiv) {
+  const downloadButton = mediaDiv?.querySelector('.download-button');
+  if (downloadButton?.dataset.busy === 'true') return;
+  if (downloadButton) downloadButton.dataset.busy = 'true';
+  try {
+    await downloadFileInner(url, fileName, mediaDiv);
+  } finally {
+    if (downloadButton) delete downloadButton.dataset.busy;
+  }
+}
+
+async function downloadFileInner(url, fileName = null, mediaDiv) {
   if(!await shouldDownload()) {
     console.warn('Download was cancelled.');
     return;

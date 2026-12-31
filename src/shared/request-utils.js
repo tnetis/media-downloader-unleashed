@@ -37,6 +37,37 @@ function safeDecodeURI(value) {
   }
 }
 
+function getMultipartBoundary(contentType) {
+  const match = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(String(contentType || ''));
+  if (!match) return '';
+  return String(match[1] || match[2] || '').trim();
+}
+
+function normalizeFormDataEntries(data) {
+  const entries = [];
+  if (Array.isArray(data)) {
+    for (const entry of data) {
+      if (!entry || entry.name === undefined) continue;
+      entries.push({
+        name: String(entry.name),
+        value: entry.value,
+        file: entry.file instanceof Blob ? entry.file : null
+      });
+    }
+    return entries;
+  }
+  if (data && typeof data === 'object') {
+    // Firefox webRequest exposes formData as { field: [value1, value2] }.
+    for (const [name, values] of Object.entries(data)) {
+      const list = Array.isArray(values) ? values : [values];
+      for (const value of list) {
+        entries.push({ name, value, file: null });
+      }
+    }
+  }
+  return entries;
+}
+
 // requestBody captured by detector.js is wrapped as {type:'base64'|'formData', data}
 // so it can be stored in session storage. Fetch needs the decoded body.
 function getRequestFetchBody(request) {
@@ -56,15 +87,44 @@ function getRequestFetchBody(request) {
       return null;
     }
   }
-  if (requestBody.type === 'formData' && Array.isArray(requestBody.data)) {
+  if (requestBody.type === 'formData') {
     try {
+      const entries = normalizeFormDataEntries(requestBody.data);
+      const contentType = getHeaderValue(request?.requestHeaders, 'content-type');
+      const normalizedContentType = String(contentType || '').split(';')[0].trim().toLowerCase();
+
+      if (normalizedContentType === 'application/x-www-form-urlencoded') {
+        const params = new URLSearchParams();
+        for (const entry of entries) {
+          if (entry.value !== undefined && entry.value !== null) {
+            params.append(entry.name, String(entry.value));
+          }
+        }
+        return params;
+      }
+
+      if (normalizedContentType === 'multipart/form-data' && entries.every(entry => !entry.file)) {
+        const boundary = getMultipartBoundary(contentType);
+        if (boundary) {
+          // Re-encode using the original boundary so the captured
+          // Content-Type header (which includes that boundary) stays valid.
+          const escapeName = (value) => String(value).replace(/[\r\n]/g, ' ').replace(/"/g, '%22');
+          let body = '';
+          for (const entry of entries) {
+            if (entry.value === undefined || entry.value === null) continue;
+            body += `--${boundary}\r\nContent-Disposition: form-data; name="${escapeName(entry.name)}"\r\n\r\n${String(entry.value)}\r\n`;
+          }
+          body += `--${boundary}--\r\n`;
+          return body;
+        }
+      }
+
       const formData = new FormData();
-      for (const entry of requestBody.data) {
-        if (!entry || entry.name === undefined) continue;
+      for (const entry of entries) {
         if (entry.file instanceof Blob) {
           formData.append(entry.name, entry.file, entry.file.name || 'file');
-        } else if (entry.value !== undefined) {
-          formData.append(entry.name, entry.value);
+        } else if (entry.value !== undefined && entry.value !== null) {
+          formData.append(entry.name, String(entry.value));
         }
       }
       return formData;

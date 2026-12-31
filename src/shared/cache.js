@@ -13,11 +13,32 @@ const DB_NAME = "MediaCacheDB";
 const DB_VERSION = 2;
 const STORE_NAME = "network-cache";
 const QUEUED_DOWNLOADS_STORE = "queued-downloads";
+const PRIVATE_CACHE_PREFIX = "private:";
+
+let cacheDbPromise = null;
+
+function getCacheKey(url, incognito = false) {
+  return incognito ? `${PRIVATE_CACHE_PREFIX}${url}` : String(url);
+}
+
+function getCacheUrlFromKey(key) {
+  const text = String(key || "");
+  return text.startsWith(PRIVATE_CACHE_PREFIX)
+    ? text.slice(PRIVATE_CACHE_PREFIX.length)
+    : text;
+}
 
 function openCacheDB() {
-  return new Promise((resolve, reject) => {
+  if (cacheDbPromise) return cacheDbPromise;
+  cacheDbPromise = new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, DB_VERSION);
-    request.onerror = (event) => reject(event.target.error || "IDB Open Error");
+    request.onerror = (event) => {
+      cacheDbPromise = null;
+      reject(event.target.error || "IDB Open Error");
+    };
+    request.onblocked = () => {
+      console.warn("MediaCacheDB upgrade is blocked by another extension view.");
+    };
     request.onupgradeneeded = (event) => {
       const db = event.target.result;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
@@ -27,8 +48,16 @@ function openCacheDB() {
         db.createObjectStore(QUEUED_DOWNLOADS_STORE, { keyPath: "id" });
       }
     };
-    request.onsuccess = (event) => resolve(event.target.result);
+    request.onsuccess = (event) => {
+      const db = event.target.result;
+      db.onversionchange = () => {
+        db.close();
+        cacheDbPromise = null;
+      };
+      resolve(db);
+    };
   });
+  return cacheDbPromise;
 }
 
 async function storeQueuedDownloadBlob(id, blob) {
