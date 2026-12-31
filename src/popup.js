@@ -40,6 +40,33 @@ function getProjectUrl(path = '') {
   return `${homepage.replace(/\/$/, '')}/${String(path).replace(/^\//, '')}`;
 }
 
+const VOLATILE_MEDIA_QUERY_KEYS = new Set([
+  'bytestart', 'byteend', 'range', 'start', 'end', 'begin', 'rn', 'rbuf',
+  'oh', 'oe', '__gda__', '_', 'expires', 'expire'
+]);
+
+function getMediaGroupKey(url) {
+  try {
+    const parsed = new URL(url);
+    const params = Array.from(parsed.searchParams.entries())
+      .filter(([key]) => !VOLATILE_MEDIA_QUERY_KEYS.has(key.toLowerCase()))
+      .sort(([a], [b]) => a.localeCompare(b));
+    const search = params.length ? `?${new URLSearchParams(params).toString()}` : '';
+    return `${parsed.origin}${parsed.pathname}${search}`.toLowerCase();
+  } catch (error) {
+    return normalizeUrlForComparison(url);
+  }
+}
+
+function isRequestPartialResponse(request) {
+  if (!request) return false;
+  if (request.isPartialResponse === true) return true;
+  if (request.isPartialResponse === false) return false;
+  const headers = request.responseHeaders || [];
+  const status = request.responseStatus ?? request.statusCode ?? 0;
+  return getResponsePartialState(status, headers).isPartial;
+}
+
 function getSafeSourceHostname(request) {
   const referer = getRequestReferer(request);
   for (const candidate of [referer, request?.url]) {
@@ -126,6 +153,8 @@ document.addEventListener('DOMContentLoaded', () => {
   if (mediaFilter) mediaFilter.addEventListener('change', () => loadMediaList());
   const mediaSort = document.getElementById('media-sort');
   if (mediaSort) mediaSort.addEventListener('change', () => loadMediaList());
+  const showFragmentsToggle = document.getElementById('show-fragments');
+  if (showFragmentsToggle) showFragmentsToggle.addEventListener('change', () => loadMediaList());
   const refreshDownloads = document.getElementById('refresh-downloads');
   if (refreshDownloads) refreshDownloads.addEventListener('click', () => refreshDownloadActivityList());
   document.getElementById('clear-list').addEventListener('click', () => {
@@ -928,6 +957,7 @@ function loadMediaList() {
   const errorMessage = document.getElementById('media-error-message');
   const countLabel = document.getElementById('media-count');
   const hiddenSegmentsInfo = document.getElementById('hidden-segments-info');
+  const hiddenFragmentsInfo = document.getElementById('hidden-fragments-info');
   const endOfMediaList = document.getElementById('end-of-media-list');
   const endOfMediaListLink = document.getElementById('end-of-media-list-link');
   const androidEndNote = document.getElementById('end-of-media-list-android');
@@ -943,6 +973,7 @@ function loadMediaList() {
   emptyState.hidden = true;
   errorState.hidden = true;
   hiddenSegmentsInfo.hidden = true;
+  if (hiddenFragmentsInfo) hiddenFragmentsInfo.hidden = true;
   if (endOfMediaList) endOfMediaList.hidden = true;
   if (countLabel) countLabel.textContent = '';
   if (endOfMediaListLink) {
@@ -965,6 +996,7 @@ function loadMediaList() {
     const searchQuery = String(document.getElementById('media-search')?.value || '').trim().toLowerCase();
     const filterValue = document.getElementById('media-filter')?.value || 'all';
     const sortValue = document.getElementById('media-sort')?.value || 'newest';
+    const showFragments = !!document.getElementById('show-fragments')?.checked;
 
     const ongoingDownloads = await browser.runtime.sendMessage({ action: 'getOngoingDownloads' }) || [];
     if (loadToken !== mediaListLoadCounter) return;
@@ -997,7 +1029,12 @@ function loadMediaList() {
         continue;
       }
 
-      const firstRequest = requests[0];
+      const sortedRequests = [...requests].sort((a, b) =>
+        Number(isRequestPartialResponse(a)) - Number(isRequestPartialResponse(b)) ||
+        (parseInt(b?.size, 10) || 0) - (parseInt(a?.size, 10) || 0) ||
+        (Number(b?.timeStamp) || 0) - (Number(a?.timeStamp) || 0)
+      );
+      const firstRequest = sortedRequests[0];
       const contentType = getHeaderValue(firstRequest?.responseHeaders, 'content-type').toLowerCase();
       let mimeMatch = false;
       if (useMimeDetection && Array.isArray(firstRequest?.responseHeaders)) {
@@ -1030,20 +1067,75 @@ function loadMediaList() {
         continue;
       }
 
+      const requestSizes = sortedRequests.map(request => parseInt(request?.size, 10) || 0);
+      const isPartial = sortedRequests.length > 0 && sortedRequests.every(request => isRequestPartialResponse(request));
+      const isManifest = isManifestRequest(url, firstRequest);
+
       entries.push({
         url,
-        requests,
+        requests: sortedRequests,
         mediaURL,
         kind,
         displayName,
         contentType,
         timeStamp: Number(firstRequest?.timeStamp) || 0,
-        size: parseInt(firstRequest?.size, 10) || 0,
-        isFromCurrentTab: Number.isFinite(currentTabId) && requests.some(request => request.tabId === currentTabId)
+        size: requestSizes.length ? Math.max(...requestSizes) : 0,
+        isPartial,
+        isManifest,
+        isFromCurrentTab: Number.isFinite(currentTabId) && sortedRequests.some(request => request.tabId === currentTabId)
       });
     }
 
+    const getEntryRank = (entry) => {
+      if (entry.isManifest) return 0;
+      if (entry.isPartial) return 2;
+      return 1;
+    };
+
+    const groupMap = new Map();
+    for (const entry of entries) {
+      const key = `${getMediaGroupKey(entry.url)}|${entry.kind}`;
+      if (!groupMap.has(key)) groupMap.set(key, []);
+      groupMap.get(key).push(entry);
+    }
+
+    let hiddenFragmentCount = 0;
+    const groupedEntries = [];
+    for (const groupEntries of groupMap.values()) {
+      groupEntries.sort((a, b) =>
+        getEntryRank(a) - getEntryRank(b) ||
+        (b.size || 0) - (a.size || 0) ||
+        (b.timeStamp || 0) - (a.timeStamp || 0)
+      );
+      const best = groupEntries[0];
+      const partialEntries = groupEntries.filter(entry => entry.isPartial);
+      if (best.isPartial) {
+        if (showFragments) {
+          for (const entry of groupEntries) {
+            entry.groupedVariantCount = groupEntries.length;
+            groupedEntries.push(entry);
+          }
+        } else {
+          hiddenFragmentCount += groupEntries.length;
+        }
+        continue;
+      }
+      if (showFragments) {
+        for (const entry of partialEntries) {
+          entry.groupedVariantCount = groupEntries.length;
+          groupedEntries.push(entry);
+        }
+      } else {
+        hiddenFragmentCount += partialEntries.length;
+        best.hiddenPartialCount = partialEntries.length;
+      }
+      best.groupedVariantCount = groupEntries.length;
+      groupedEntries.push(best);
+    }
+
     const compareEntries = (a, b) => {
+      const rankDiff = getEntryRank(a) - getEntryRank(b);
+      if (rankDiff !== 0) return rankDiff;
       switch (sortValue) {
         case 'oldest':
           return (a.timeStamp || 0) - (b.timeStamp || 0);
@@ -1057,8 +1149,8 @@ function loadMediaList() {
       }
     };
 
-    const tabEntries = entries.filter(entry => entry.isFromCurrentTab).sort(compareEntries);
-    const otherEntries = entries.filter(entry => !entry.isFromCurrentTab).sort(compareEntries);
+    const tabEntries = groupedEntries.filter(entry => entry.isFromCurrentTab).sort(compareEntries);
+    const otherEntries = groupedEntries.filter(entry => !entry.isFromCurrentTab).sort(compareEntries);
     const orderedEntries = [...tabEntries, ...otherEntries];
 
     if (countLabel) {
@@ -1139,6 +1231,13 @@ function loadMediaList() {
       kindBadge.className = `media-kind-badge media-kind-${kind}`;
       kindBadge.textContent = browser.i18n.getMessage(kindKeyMap[kind] || 'mediaKindUnknown');
       metaDiv.appendChild(kindBadge);
+
+      if (entry.isPartial) {
+        const fragmentBadge = document.createElement('span');
+        fragmentBadge.className = 'media-fragment-badge';
+        fragmentBadge.textContent = browser.i18n.getMessage('mediaFragmentBadge');
+        metaDiv.appendChild(fragmentBadge);
+      }
 
       const descriptionDiv = document.createElement('span');
       descriptionDiv.className = 'media-description';
@@ -1321,7 +1420,7 @@ function loadMediaList() {
     };
 
     if (loadToken !== mediaListLoadCounter) return;
-    if (orderedEntries.length === 0) {
+    if (orderedEntries.length === 0 && hiddenFragmentCount === 0) {
       emptyState.hidden = false;
     }
 
@@ -1344,6 +1443,10 @@ function loadMediaList() {
     if (hiddenSegmentCount > 0) {
       hiddenSegmentsInfo.hidden = false;
       hiddenSegmentsInfo.textContent = browser.i18n.getMessage("hiddenSegmentsInfo", [String(hiddenSegmentCount)]);
+    }
+    if (hiddenFragmentsInfo && hiddenFragmentCount > 0) {
+      hiddenFragmentsInfo.hidden = false;
+      hiddenFragmentsInfo.textContent = browser.i18n.getMessage("hiddenFragmentsInfo", [String(hiddenFragmentCount)]);
     }
     if (orderedEntries.length > 0 && endOfMediaList) {
       endOfMediaList.hidden = false;

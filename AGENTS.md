@@ -78,6 +78,7 @@ Reglas:
   `completedDownloads`, `failedDownloads`, `queuedAndroidDownloads`, `pendingPopupState`, `segmentParamOverrides`, `cacheInitialized`, `ongoingDownloadsState`.
 - `headersReceivedListener`, `upsertSniffedTextMediaRequest`, `removeSessionRequest` y `recordParamDiff` usan `withUrlLock()` para serializar read-modify-write. **Mantén este patrón** si añades escrituras a `storage.session`.
 - Respuestas `text/plain` se inspeccionan con `detectPlainTextMediaMime()` (HLS/DASH/WebVTT) antes de entrar en la lista.
+- Cada petición guarda `responseStatus`, `isPartialResponse` y `contentRange` (ver `getResponsePartialState()` en `shared/media-types.js`). Las respuestas `206`/parciales no se cachean ni se procesan con `filterResponseData`; el popup las oculta por defecto y las agrupa por URL base normalizada (ignorando parámetros volátiles de rango/firma). `downloadRawMedia` rechaza fragmentos parciales en fetch y en nativo cuando la URL contiene parámetros de rango.
 - La caché de cuerpos vive en IndexedDB `MediaCacheDB`:
   - store `network-cache` (`keyPath: "url"`): respuestas cacheadas.
   - store `queued-downloads` (`keyPath: "id"`): blobs de descargas Android en cola.
@@ -111,6 +112,7 @@ Reglas:
 - Pestañas MDUI: `Home` (`value="home"`), `Downloads` (`value="downloads"`), `Settings` (`value="settings"`).
 - La lista de medios se construye en `loadMediaList()`:
   - Lee ajustes de detección y mensajes de `getMediaRequests`/`getOngoingDownloads`.
+  - Agrupa variantes de rango por URL base (`getMediaGroupKey()`), prioriza manifiestos > respuestas completas > fragmentos y oculta los fragmentos salvo que el usuario active “Show fragments”.
   - Aplica búsqueda, filtro por tipo y ordenación; usa `loadToken` para descartar cargas obsoletas.
   - Renderiza tarjetas `.media-card` con icono sprite, metadatos, selector de tamaño, botón descargar y menú overflow (copiar/previsualizar).
   - Mantiene `activeProgressListeners` para limpiar listeners al refrescar.

@@ -60,6 +60,11 @@ async function detectPlainTextMediaMime(blob) {
 async function storeInCache(url, blob, headers, status) {
     console.debug("Storing in cache:", url, "status:", status, "headers:", headers);
     try {
+        const partialState = getResponsePartialState(status, headers);
+        if (partialState.isPartial) {
+            console.debug("Refusing to cache partial response:", url, "status:", status);
+            return;
+        }
         const db = await openCacheDB();
 
         const cachedItem = await new Promise((resolve, reject) => {
@@ -260,6 +265,10 @@ async function upsertSniffedTextMediaRequest(
                     responseMeta.tabId ??
                     existing?.tabId ??
                     -1,
+
+                responseStatus: responseMeta.statusCode ?? existing?.responseStatus ?? null,
+                isPartialResponse: getResponsePartialState(responseMeta.statusCode, headers).isPartial,
+                contentRange: getHeaderValue(headers, 'content-range') || existing?.contentRange || null,
 
                 mime,
                 contentType: mime
@@ -574,7 +583,10 @@ function initListener() {
                     cookie: temporaryCookieMap.get(details.requestId) || '',
                     size: null,
                     timeStamp: null,
-                    tabId: details.tabId
+                    tabId: details.tabId,
+                    responseStatus: null,
+                    isPartialResponse: null,
+                    contentRange: null
                 };
 
                 await withUrlLock(details.url, async () => {
@@ -740,6 +752,8 @@ function initListener() {
                     }
                 }
 
+                const partialState = getResponsePartialState(details.statusCode, responseHeaders);
+
                 await withUrlLock(details.url, async () => {
                     const result = await browser.storage.session.get(details.url);
                     let existingRequests = Array.isArray(result?.[details.url]) ? result[details.url] : [];
@@ -751,6 +765,9 @@ function initListener() {
                             request.size = size;
                             request.responseHeaders = responseHeaders;
                             request.timeStamp = details.timeStamp;
+                            request.responseStatus = details.statusCode;
+                            request.isPartialResponse = partialState.isPartial;
+                            request.contentRange = partialState.contentRangeHeader || null;
                             updated = true;
                             break;
                         }
@@ -768,7 +785,10 @@ function initListener() {
                             cookie: temporaryCookieMap.get(details.requestId) || '',
                             size: size,
                             timeStamp: details.timeStamp,
-                            tabId: details.tabId
+                            tabId: details.tabId,
+                            responseStatus: details.statusCode,
+                            isPartialResponse: partialState.isPartial,
+                            contentRange: partialState.contentRangeHeader || null
                         };
 
                         existingRequests.push(mediaRequest);
@@ -1035,6 +1055,22 @@ async function processPendingCapturedResponse(requestId, url) {
             return;
         }
 
+        const responsePartialState = getResponsePartialState(
+            statusCode,
+            responseMeta.responseHeaders
+        );
+        if (responsePartialState.isPartial) {
+            console.debug(
+                "Skipping partial response:",
+                responseUrl,
+                "status:",
+                statusCode,
+                "content-range:",
+                responsePartialState.contentRangeHeader
+            );
+            return;
+        }
+
         const blob = captured.blob;
         const totalSize = blob.size;
 
@@ -1255,10 +1291,12 @@ function attachCacheListener() {
                         const cacheEnabledForRequest = meta.incognito
                             ? mediaCachePrivateEnabled
                             : mediaCacheEnabled;
-                        shouldBuffer =
+                        const metaPartialState = getResponsePartialState(meta.statusCode, meta.responseHeaders);
+                        shouldBuffer = !metaPartialState.isPartial && (
                             metaContentType === "text/plain" ||
                             (cacheEnabledForRequest &&
-                                (isMediaContentType(metaContentType) || metaUrlMatches));
+                                (isMediaContentType(metaContentType) || metaUrlMatches))
+                        );
                     }
                     if (shouldBuffer) {
                         chunks.push(event.data);

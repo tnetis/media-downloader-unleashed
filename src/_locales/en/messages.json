@@ -1101,5 +1101,31 @@
     "previewDashUnsupported": {
         "message": "MPD (DASH) streams cannot be previewed in the browser. You can download them from the media list instead.",
         "description": "Message shown when trying to preview a DASH MPD stream."
+    },
+    "showFragmentsLabel": {
+        "message": "Show fragments",
+        "description": "Checkbox label to reveal partial/fragment media responses."
+    },
+    "hiddenFragmentsInfo": {
+        "message": "⚠️ $COUNT$ fragment response(s) hidden. Enable \"Show fragments\" to view them.",
+        "description": "Info shown when partial media fragments are hidden from the list.",
+        "placeholders": {
+            "COUNT": {
+                "content": "$1",
+                "example": "5"
+            }
+        }
+    },
+    "mediaFragmentBadge": {
+        "message": "Fragment",
+        "description": "Badge shown on a partial media response card."
+    },
+    "partialResponseError": {
+        "message": "The server returned only a partial media fragment. The full file could not be downloaded.",
+        "description": "Error shown when a raw media response is a partial 206 fragment."
+    },
+    "incompleteDownloadError": {
+        "message": "The download ended before receiving the full file.",
+        "description": "Error shown when the received bytes are fewer than Content-Length."
     }
 }

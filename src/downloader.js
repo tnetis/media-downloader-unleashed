@@ -399,21 +399,27 @@ async function fetchWithCache(url, options = {}, skipCache = false) {
     });
 
     if (cachedItem && cachedItem.data) {
-      console.log("⚡ IndexedDB Cache hit for:", url);
-      const responseHeaders = new Headers();
+      const cachedHeaders = Array.isArray(cachedItem.headers) ? cachedItem.headers : [];
+      const cachedPartialState = getResponsePartialState(cachedItem.status, cachedHeaders);
+      if (cachedPartialState.isPartial) {
+        console.debug("⚡ Ignoring partial cached response:", url, "status:", cachedItem.status);
+      } else {
+        console.log("⚡ IndexedDB Cache hit for:", url);
+        const responseHeaders = new Headers();
 
-      for (const h of cachedItem.headers || []) {
-        responseHeaders.append(h.name, h.value);
+        for (const h of cachedHeaders) {
+          responseHeaders.append(h.name, h.value);
+        }
+        const cachedStatus = Number(cachedItem.status);
+        const safeStatus = Number.isInteger(cachedStatus) && cachedStatus >= 200 && cachedStatus <= 599
+          ? cachedStatus
+          : 200;
+        return new Response(cachedItem.data, {
+          status: safeStatus,
+          statusText: "OK (Cached)",
+          headers: responseHeaders
+        });
       }
-      const cachedStatus = Number(cachedItem.status);
-      const safeStatus = Number.isInteger(cachedStatus) && cachedStatus >= 200 && cachedStatus <= 599
-        ? cachedStatus
-        : 200;
-      return new Response(cachedItem.data, {
-        status: safeStatus,
-        statusText: "OK (Cached)",
-        headers: responseHeaders
-      });
     } else {
       console.log("⚡ IndexedDB Cache miss for:", url);
     }
@@ -437,6 +443,9 @@ async function downloadRawMedia(url, fileName, headers, downloadMethod, request,
       handleProgressUpdate({ action: 'updateProgress', percentage: null, requestId: request.requestId, processed: null, total: null }); // Initialize progress
       fileName = sanitizeFileName(fileName);
       if (downloadMethod === 'browser') {
+      if (request?.isPartialResponse) {
+        throw new Error(browser.i18n.getMessage("partialResponseError"));
+      }
       // Use the browser.downloads API to download the file
       const downloadId = await browser.downloads.download({
         url,
@@ -476,6 +485,11 @@ async function downloadRawMedia(url, fileName, headers, downloadMethod, request,
         throw new Error(`Error downloading media file with fetch: ${response.status}`);
       }
 
+      const partialState = getResponsePartialState(response.status, response.headers);
+      if (partialState.isPartial) {
+        throw new Error(browser.i18n.getMessage("partialResponseError"));
+      }
+
       // Get the total size from Content-Length header
       const contentLength = parseInt(response.headers.get('content-length') || '0', 10);
       
@@ -510,6 +524,10 @@ async function downloadRawMedia(url, fileName, headers, downloadMethod, request,
       } catch (error) {
         reader.cancel();
         throw new Error(`Error reading response stream: ${error.message}`);
+      }
+
+      if (contentLength > 0 && receivedLength < contentLength) {
+        throw new Error(browser.i18n.getMessage("incompleteDownloadError"));
       }
 
       // Create a blob from the chunks and trigger a download

@@ -101,12 +101,48 @@ function normalizeContentType(value) {
 }
 
 function getHeaderValue(headers, headerName) {
-  if (!Array.isArray(headers)) return '';
+  if (!headers) return '';
   const lowerHeaderName = String(headerName || '').toLowerCase();
+  if (typeof headers.get === 'function' && !Array.isArray(headers)) {
+    return headers.get(lowerHeaderName) || '';
+  }
+  if (!Array.isArray(headers)) return '';
   return headers.find((header) =>
     header && typeof header.name === 'string' &&
     header.name.toLowerCase() === lowerHeaderName
   )?.value || '';
+}
+
+function parseContentRange(value) {
+  if (!value) return null;
+  const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(String(value).trim());
+  if (!match) return null;
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  const total = match[3] === '*' ? null : Number(match[3]);
+  const isComplete = total !== null && start === 0 && end === total - 1;
+  return {
+    start,
+    end,
+    total,
+    isComplete,
+    isPartial: !isComplete
+  };
+}
+
+function getResponsePartialState(statusCode, headers) {
+  const status = Number(statusCode) || 0;
+  const contentRangeHeader = getHeaderValue(headers, 'content-range');
+  const contentRange = parseContentRange(contentRangeHeader);
+  const partialByStatus = status === 206 && !(contentRange && contentRange.isComplete);
+  const partialByRange = !!contentRange && !contentRange.isComplete;
+  return {
+    status,
+    contentRange,
+    contentRangeHeader: contentRangeHeader || '',
+    isCompleteRange: !!(contentRange && contentRange.isComplete),
+    isPartial: partialByStatus || partialByRange
+  };
 }
 
 function getContentType(headers) {

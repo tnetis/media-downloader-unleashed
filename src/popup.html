@@ -112,6 +112,10 @@ THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR I
               <mdui-menu-item value="name" data-translate="sortName">Name</mdui-menu-item>
               <mdui-menu-item value="size" data-translate="sortSize">Size</mdui-menu-item>
             </mdui-select>
+            <label class="toolbar-toggle" for="show-fragments">
+              <input type="checkbox" id="show-fragments">
+              <span data-translate="showFragmentsLabel">Show fragments</span>
+            </label>
             <span id="media-count" aria-live="polite"></span>
             <mdui-button-icon id="refresh-list-top" class="toolbar-icon-button"
               data-translate-aria-label="refreshListButton">
@@ -138,6 +142,7 @@ THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR I
         <div id="media-list" class="media-list"></div>
         <div id="media-list-footer">
           <div id="hidden-segments-info" hidden></div>
+          <div id="hidden-fragments-info" hidden></div>
           <div id="end-of-media-list" hidden>
             <span data-translate="endOfMediaList">That's all we could find! If you don't see the media you're looking for, try starting the media then refreshing the list. If you still don't see it, change media detection method in the settings. For more help, click the '?' button at the bottom left.</span>
             <br>

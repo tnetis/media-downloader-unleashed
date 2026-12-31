@@ -284,7 +284,8 @@ mdui-bottom-app-bar {
     color: rgb(var(--mdui-color-error));
 }
 
-#hidden-segments-info {
+#hidden-segments-info,
+#hidden-fragments-info {
     margin: 8px 12px;
     padding: 8px 12px;
     border-radius: 10px;
@@ -292,6 +293,29 @@ mdui-bottom-app-bar {
     font-size: 0.85em;
     color: rgb(var(--mdui-color-on-surface-variant));
     text-align: center;
+}
+
+.toolbar-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.85em;
+    color: rgb(var(--mdui-color-on-surface-variant));
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.toolbar-toggle input {
+    accent-color: rgb(var(--mdui-color-primary));
+}
+
+.media-fragment-badge {
+    display: inline-block;
+    padding: 1px 8px;
+    border-radius: 999px;
+    background-color: rgb(var(--mdui-color-error-container));
+    color: rgb(var(--mdui-color-on-error-container));
+    font-size: 0.95em;
 }
 
 #end-of-media-list {
